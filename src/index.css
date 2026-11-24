@@ -1,0 +1,101 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: 'Playfair Display', Georgia, serif;
+  --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+  /* Feminine Pastel Rose-Quartz & Mauve Berry primary palette (replaces clinical cold cyan-blue) */
+  --color-sky-50: #FFF5F8;
+  --color-sky-100: #FCE8F0;
+  --color-sky-200: #F7CFE0;
+  --color-sky-300: #EEA7C4;
+  --color-sky-400: #DF76A1;
+  --color-sky-500: #CA4E82;
+  --color-sky-600: #B3396C;
+  --color-sky-700: #932B57;
+  --color-sky-800: #782347;
+  --color-sky-900: #601E3A;
+  --color-sky-950: #390F22;
+
+  /* Warm Blush-Pearl & Plum-Charcoal Neutrals */
+  --color-slate-50: #FCF7F9;
+  --color-slate-100: #F7EDF2;
+  --color-slate-200: #EAD6E1;
+  --color-slate-300: #D8BECA;
+  --color-slate-400: #99798B;
+  --color-slate-500: #765768;
+  --color-slate-600: #5B3F4F;
+  --color-slate-700: #462D3B;
+  --color-slate-800: #2C1D26;
+  --color-slate-900: #1F141B;
+  --color-slate-950: #140D12;
+}
+
+:root {
+  --app-canvas-bg: #FDF8FA;
+  --app-canvas-dark: #140D12;
+  --app-chrome-surface: #FFFFFF;
+  --app-chrome-surface-dark: #1F141B;
+  --app-chrome-border: #F4C6D9;
+  --app-chrome-border-dark: #5E233C;
+  --app-gradient-from: #B3396C;
+  --app-gradient-to: #98528F;
+  --app-toast-bg: #4A2033;
+  --app-scrollbar-thumb: #E8C4D5;
+  --app-scrollbar-thumb-dark: #4C3141;
+}
+
+@layer base {
+  body {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: var(--app-canvas-bg);
+  }
+  .dark body {
+    background-color: var(--app-canvas-dark);
+  }
+}
+
+/* Custom subtle themed scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--app-scrollbar-thumb, #E8C4D5);
+  border-radius: 9999px;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: var(--app-scrollbar-thumb-dark, #4C3141);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-sky-300, #D59BB7);
+}
+
+/* Print utilities for medical recipes and consent forms */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .print-area, .print-area * {
+    visibility: visible;
+  }
+  .print-area {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+  }
+  .no-print {
+    display: none !important;
+  }
+}
