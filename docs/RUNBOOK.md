@@ -111,6 +111,23 @@ docker compose ps                    # postgres/minio/app en "running (healthy)"
 - **Disco:** alerte al 80 %. El consumo principal son las imágenes de MinIO.
 - **Backups:** si `backups/` crece sin control, revise `BACKUP_RETENTION_DAYS`.
 
+### pgAdmin (opcional, bajo demanda)
+
+No arranca con `docker compose up -d`: está en el perfil `tools`.
+
+```bash
+docker compose --profile tools up -d pgadmin    # levantar
+docker compose --profile tools stop pgadmin     # apagar al terminar
+```
+
+Escucha solo en `127.0.0.1:5050`. En el VPS, acceda por túnel SSH
+(`ssh -L 5050:127.0.0.1:5050 deploy@TU_IP`) y abra `http://localhost:5050`.
+Credenciales: `PGADMIN_EMAIL` / `PGADMIN_PASSWORD` del `.env`; al registrar el
+servidor use host `postgres`, puerto `5432`, base `mas_ortodoncia` y usuario
+`mas_app`.
+
+**Nunca abra el puerto 5050 en el firewall.** Tiene acceso total a la base.
+
 ---
 
 ## 7. Actualización de la aplicación

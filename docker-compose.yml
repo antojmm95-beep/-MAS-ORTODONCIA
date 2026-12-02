@@ -91,31 +91,66 @@ services:
     networks:
       - internal
 
-  # Reverse proxy con HTTPS automático. Descomente y configure DOMAIN en .env
-  # cuando tenga dominio apuntando al servidor.
-  # caddy:
-  #   image: caddy:2-alpine
-  #   restart: unless-stopped
-  #   ports:
-  #     - "80:80"
-  #     - "443:443"
-  #   environment:
-  #     DOMAIN: ${DOMAIN:?Defina DOMAIN en .env}
-  #   volumes:
-  #     - ./Caddyfile:/etc/caddy/Caddyfile:ro
-  #     - caddy_data:/data
-  #     - caddy_config:/config
-  #   depends_on:
-  #     - app
-  #   networks:
-  #     - internal
+  # Reverse proxy con HTTPS automático. Requiere DOMAIN en .env apuntando al
+  # servidor. Solo este servicio publica puertos al exterior: la app queda en
+  # 127.0.0.1 y postgres/minio nunca salen de la red interna.
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:?Defina DOMAIN en .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - app
+    networks:
+      - internal
+
+  # pgAdmin — administración visual de PostgreSQL.
+  #
+  # Está bajo el perfil `tools`, así que NO arranca con `docker compose up -d`.
+  # Solo se levanta a propósito:
+  #   docker compose --profile tools up -d pgadmin
+  #
+  # Escucha únicamente en 127.0.0.1:5050 (no accesible desde internet). Para
+  # usarlo en un VPS, abre un túnel SSH:
+  #   ssh -L 5050:127.0.0.1:5050 deploy@TU_IP
+  # y luego visita http://localhost:5050
+  pgadmin:
+    image: dpage/pgadmin4:8
+    profiles: ["tools"]
+    restart: unless-stopped
+    environment:
+      # Debe ser un email con TLD real: pgAdmin rechaza dominios como `.local`
+      # y entra en bucle de reinicio si no lo es.
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@ortodoncia.com}
+      # PostgreSQL exige mínimo 6 caracteres; pgAdmin también.
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:?Defina PGADMIN_PASSWORD en .env}
+      # Menos clics e I/O para un uso ocasional: sin comprobación de versiones.
+      PGADMIN_CONFIG_UPGRADE_CHECK_ENABLED: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    ports:
+      - "127.0.0.1:5050:80"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal
 
 volumes:
   postgres_data:
   minio_data:
   app_data:
-  # caddy_data:
-  # caddy_config:
+  caddy_data:
+  caddy_config:
+  pgadmin_data:
 
 networks:
   internal:

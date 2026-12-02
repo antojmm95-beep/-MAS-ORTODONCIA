@@ -12,6 +12,7 @@ COPY public ./public
 COPY src ./src
 COPY server.ts ./
 COPY migrations ./migrations
+COPY scripts ./scripts
 
 RUN npm run build
 
@@ -28,6 +29,7 @@ RUN npm ci --omit=dev --legacy-peer-deps --no-audit --no-fund && npm cache clean
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/src ./src
 COPY --from=build /app/migrations ./migrations
+COPY --from=build /app/scripts ./scripts
 COPY server.ts ./
 COPY tsconfig.json ./
 
