@@ -119,12 +119,12 @@ export const OdontogramView: React.FC = () => {
     setToothWholeStatus,
     setMultipleTeethWholeStatus,
     setToothStatusSequence,
+    finalizeOdontogramTooth,
     clearTooth,
     getToothCondition,
     setCurrentTab,
     addPendingCheckoutItem,
     addSecuenciaTratamiento,
-    updatePatient,
     doctors,
     activeDoctor,
     showToast
@@ -268,35 +268,39 @@ export const OdontogramView: React.FC = () => {
       const treatmentDesc = existing?.treatmentName || `Tratamiento y Restauración Pieza #${toothNum}`;
       const price = existing?.cost || 40;
 
-      addSecuenciaTratamiento({
-        patientId: selectedPatient.id,
-        date: new Date().toISOString().split('T')[0],
-        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        toothNumber: toothNum,
-        procedure: treatmentDesc,
-        notes: buildAutoSecuenciaNote({
-          procedureName: treatmentDesc,
-          toothNumber: toothNum
-        }),
-        doctorName: activeDoctor?.name || doctors[0]?.name || 'Odontólogo Tratante',
-        isAutomated: true
-      });
+      // El ledger decide primero si el cargo es nuevo: repetir la acción no duplica
+      // ni la deuda ni la secuencia ni la cuenta por cobrar.
+      const charged = finalizeOdontogramTooth(selectedPatient.id, toothNum, treatmentDesc, price);
 
-      addPendingCheckoutItem({
-        patientId: selectedPatient.id,
-        patientName: selectedPatient.name,
-        treatmentName: `${treatmentDesc} - Pieza #${toothNum}`,
-        amountUsd: price,
-        doctorName: activeDoctor?.name || doctors[0]?.name || 'Odontólogo Tratante'
-      });
+      if (charged) {
+        addSecuenciaTratamiento({
+          patientId: selectedPatient.id,
+          date: new Date().toISOString().split('T')[0],
+          time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          toothNumber: toothNum,
+          procedure: treatmentDesc,
+          notes: buildAutoSecuenciaNote({
+            procedureName: treatmentDesc,
+            toothNumber: toothNum
+          }),
+          doctorName: activeDoctor?.name || doctors[0]?.name || 'Odontólogo Tratante',
+          isAutomated: true
+        });
 
-      updatePatient({
-        ...selectedPatient,
-        balance: selectedPatient.balance + price,
-        totalBilled: selectedPatient.totalBilled + price
-      });
+        addPendingCheckoutItem({
+          patientId: selectedPatient.id,
+          patientName: selectedPatient.name,
+          treatmentName: `${treatmentDesc} - Pieza #${toothNum}`,
+          amountUsd: price,
+          doctorName: activeDoctor?.name || doctors[0]?.name || 'Odontólogo Tratante'
+        });
+      }
 
-      showToast(`Pieza #${toothNum} finalizada: Reflejada en Secuencia de Tratamiento y Cuentas por Cobrar`);
+      showToast(
+        charged
+          ? `Pieza #${toothNum} finalizada: Reflejada en Secuencia de Tratamiento y Cuentas por Cobrar`
+          : `Pieza #${toothNum} ya estaba cargada: no se duplica la deuda del paciente`
+      );
     } else if (status === 'finalizado' && alreadyFinalized) {
       showToast(`Pieza #${toothNum} ya se encuentra finalizada en Secuencia y Cobros`);
     } else {

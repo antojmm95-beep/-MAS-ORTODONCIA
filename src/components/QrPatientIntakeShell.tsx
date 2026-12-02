@@ -6,6 +6,7 @@ import {
   QrPatientIntakePayload,
   resolvePublicQrOrigin
 } from '../utils/qrIntakeMode';
+import { buildQrDataUrl } from '../utils/qrCode';
 import {
   AlertCircle,
   CheckCircle2,
@@ -251,7 +252,7 @@ export const QrPatientIntakeShell: React.FC<QrPatientIntakeShellProps> = ({
       payload,
       clinicConfig.publicQrBaseUrl
     );
-    const handoffQrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(handoffUrl)}`;
+    const handoffQrImgUrl = buildQrDataUrl(handoffUrl, { width: 160, margin: 1 });
 
     const waSummary = [
       `*HISTORIA CLÍNICA DIGITAL — ${clinicConfig.clinicName}*`,

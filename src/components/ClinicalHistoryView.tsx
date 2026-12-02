@@ -16,6 +16,7 @@ import { EmptyPatientState } from './EmptyPatientState';
 import { ClinicLogoMark } from './ClinicLogoMark';
 import { CLINIC_BRAND_NAME } from '../utils/clinicBranding';
 import { buildPatientHistoryQrUrl } from '../utils/qrIntakeMode';
+import { buildQrDataUrl } from '../utils/qrCode';
 import { 
   User, 
   AlertTriangle, 
@@ -1373,7 +1374,7 @@ export const ClinicalHistoryView: React.FC<ClinicalHistoryViewProps> = ({ onOpen
                   return (
                     <>
                       <img
-                        src={`https://api.qrserver.com/v1/create-qr-code/?size=80x80&data=${encodeURIComponent(patientQrUrl)}`}
+                        src={buildQrDataUrl(patientQrUrl, { width: 80, margin: 1 })}
                         alt="QR Historia"
                         className="w-14 h-14 bg-white p-1 rounded border border-sky-300 shrink-0"
                       />

@@ -17,6 +17,7 @@ import {
   resolveBudgetRate,
   resolveDoctorCredentials
 } from '../utils/budgetDocument';
+import { toCents, fromCents, lineAmountsCents } from '../utils/money';
 import { PresupuestoDispatchMode, PresupuestoDocumentModal } from './PresupuestoDocumentModal';
 import { EmptyPatientState } from './EmptyPatientState';
 import { 
@@ -69,7 +70,6 @@ export const BudgetView: React.FC = () => {
     exchangeRate,
     rates,
     addVoiceBudgetItem,
-    addPendingCheckoutItem,
     createInstallmentPlan,
     catalogItems,
     doctors,
@@ -164,8 +164,9 @@ export const BudgetView: React.FC = () => {
     e.preventDefault();
     if (!selectedTreatmentItem) return;
 
-    const discountAmount = (customPrice * quantity * itemDiscount) / 100;
-    const itemTotal = (customPrice * quantity) - discountAmount;
+    const lineAmounts = lineAmountsCents(toCents(customPrice), quantity, itemDiscount);
+    const discountAmount = fromCents(lineAmounts.discountCents);
+    const itemTotal = fromCents(lineAmounts.totalCents);
 
     const newItem: BudgetItem = {
       id: `bi-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`,
@@ -187,16 +188,24 @@ export const BudgetView: React.FC = () => {
 
     if (currentBudget) {
       const updatedItems = [...currentBudget.items, newItem];
-      const newSubtotal = updatedItems.reduce((acc, i) => acc + (i.price * i.quantity), 0);
-      const newDiscountTotal = updatedItems.reduce((acc, i) => acc + ((i.price * i.quantity * i.discount) / 100), 0);
-      const newTotal = newSubtotal - newDiscountTotal;
+      const totals = updatedItems.reduce(
+        (acc, i) => {
+          const line = lineAmountsCents(toCents(i.price), i.quantity, i.discount);
+          return {
+            subtotalCents: acc.subtotalCents + line.grossCents,
+            discountCents: acc.discountCents + line.discountCents,
+            totalCents: acc.totalCents + line.totalCents
+          };
+        },
+        { subtotalCents: 0, discountCents: 0, totalCents: 0 }
+      );
 
       updateBudget({
         ...currentBudget,
         items: updatedItems,
-        subtotal: newSubtotal,
-        discountTotal: newDiscountTotal,
-        total: newTotal
+        subtotal: fromCents(totals.subtotalCents),
+        discountTotal: fromCents(totals.discountCents),
+        total: fromCents(totals.totalCents)
       });
     } else {
       if (!selectedPatient) return;
@@ -210,7 +219,7 @@ export const BudgetView: React.FC = () => {
         doctorColegiado: docCreds.colegiado,
         doctorMpps: docCreds.mpps,
         items: [newItem],
-        subtotal: customPrice * quantity,
+        subtotal: fromCents(lineAmounts.grossCents),
         discountTotal: discountAmount,
         tax: 0,
         total: itemTotal,
@@ -244,16 +253,24 @@ export const BudgetView: React.FC = () => {
   const handleRemoveItem = (itemId: string) => {
     if (!currentBudget) return;
     const updatedItems = currentBudget.items.filter(i => i.id !== itemId);
-    const newSubtotal = updatedItems.reduce((acc, i) => acc + (i.price * i.quantity), 0);
-    const newDiscountTotal = updatedItems.reduce((acc, i) => acc + ((i.price * i.quantity * i.discount) / 100), 0);
-    const newTotal = newSubtotal - newDiscountTotal;
+    const totals = updatedItems.reduce(
+      (acc, i) => {
+        const line = lineAmountsCents(toCents(i.price), i.quantity, i.discount);
+        return {
+          subtotalCents: acc.subtotalCents + line.grossCents,
+          discountCents: acc.discountCents + line.discountCents,
+          totalCents: acc.totalCents + line.totalCents
+        };
+      },
+      { subtotalCents: 0, discountCents: 0, totalCents: 0 }
+    );
 
     updateBudget({
       ...currentBudget,
       items: updatedItems,
-      subtotal: newSubtotal,
-      discountTotal: newDiscountTotal,
-      total: newTotal
+      subtotal: fromCents(totals.subtotalCents),
+      discountTotal: fromCents(totals.discountCents),
+      total: fromCents(totals.totalCents)
     });
   };
 
@@ -295,28 +312,11 @@ export const BudgetView: React.FC = () => {
 
   const handleAcceptAndBill = () => {
     if (!currentBudget) return;
+    // Única fuente de verdad: la aprobación no carga saldo ni duplica ítems.
+    // El cargo nace al finalizar cada tratamiento (updateBudgetItem/updateBudgetStatus),
+    // que es también el momento en que se envía a Cajas y Pagos.
     updateBudgetStatus(currentBudget.id, 'aprobado');
-    const billableItems = currentBudget.items.filter(it => it.status !== 'finalizado');
-    if (billableItems.length > 0) {
-      billableItems.forEach(it => {
-        addPendingCheckoutItem({
-          patientId: currentBudget.patientId,
-          patientName: currentBudget.patientName,
-          treatmentName: `${it.name}${it.toothNumber ? ` - Pz ${it.toothNumber}` : ''}`,
-          amountUsd: it.total,
-          doctorName: it.doctor || currentBudget.doctorName
-        });
-      });
-    } else if (currentBudget.total > 0) {
-      addPendingCheckoutItem({
-        patientId: currentBudget.patientId,
-        patientName: currentBudget.patientName,
-        treatmentName: `Presupuesto ${currentBudget.folio}`,
-        amountUsd: currentBudget.total,
-        doctorName: currentBudget.doctorName
-      });
-    }
-    showToast(`Presupuesto ${currentBudget.folio} aprobado y enviado a Multi-Pagos`);
+    showToast(`Presupuesto ${currentBudget.folio} aprobado. Se enviará a Cajas y Pagos al finalizar cada tratamiento.`);
     setCurrentTab('multi_pagos');
   };
 

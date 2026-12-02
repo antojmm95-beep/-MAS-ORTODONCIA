@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { 
   Patient, 
   Appointment, 
@@ -137,6 +137,13 @@ import {
   updateDoctorRecord
 } from '../utils/doctorManagement';
 import { applyThemeToDocument } from '../utils/themePalette';
+import { toCents, fromCents, lineTotalCents, lineAmountsCents } from '../utils/money';
+import { reserveNextFolio, FolioCounters } from '../utils/folioRegistry';
+import {
+  registerCharge,
+  hasChargeForSource,
+  ChargeRecord
+} from '../utils/billingLedger';
 
 function safeStorageGet(key: string): string | null {
   try {
@@ -288,6 +295,7 @@ interface DentalContextType {
   setToothWholeStatus: (toothNumber: number, status: ToothClinicalStatus) => void;
   setMultipleTeethWholeStatus: (toothNumbers: number[], status: ToothClinicalStatus | 'clear') => void;
   setToothStatusSequence: (toothNumber: number, status: 'pendiente' | 'en_tratamiento' | 'finalizado') => void;
+  finalizeOdontogramTooth: (patientId: string, toothNumber: number, treatmentName: string, price: number) => boolean;
   clearTooth: (toothNumber: number) => void;
   getToothCondition: (patientId: string, toothNumber: number) => ToothCondition | undefined;
 
@@ -364,7 +372,7 @@ interface DentalContextType {
 
   // Facturación Electrónica SENIAT
   seniatInvoices: FacturaElectronicaSeniat[];
-  emitFacturaSeniat: (invoice: Omit<FacturaElectronicaSeniat, 'id' | 'invoiceNumber' | 'controlNumber' | 'qrCodeUrl' | 'digitalSignatureHash'>) => FacturaElectronicaSeniat;
+  emitFacturaSeniat: (invoice: Omit<FacturaElectronicaSeniat, 'id' | 'invoiceNumber' | 'controlNumber' | 'qrCodePayload' | 'digitalSignatureHash'>) => FacturaElectronicaSeniat;
 
   // Administración & Gastos Operativos del Consultorio
   expenses: ClinicExpense[];
@@ -717,12 +725,56 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const [cashClosings, setCashClosings] = useState<CashClosingRecord[]>(() => safeParseJson('dentalcloud_cash_closings', INITIAL_CASH_CLOSINGS));
 
+  // Ledger de cargos idempotente: garantiza que un presupuesto/tratamiento se cobre una sola vez.
+  const [charges, setCharges] = useState<ChargeRecord[]>(() => safeParseJson('dentalcloud_charges', []));
+
+  // Contadores de folios: solo avanzan, nunca retroceden al borrar registros.
+  const [folioCounters, setFolioCounters] = useState<FolioCounters>(() =>
+    safeParseJson('dentalcloud_folio_counters', {})
+  );
+
+  // Refs espejo: mantienen la decisión sincronizada aun si dos acciones ocurren
+  // antes del siguiente render (doble clic, reintento o dos cobros seguidos).
+  const chargesRef = useRef<ChargeRecord[]>(charges);
+  const folioCountersRef = useRef<FolioCounters>(folioCounters);
+  const paymentsRef = useRef<PaymentReceipt[]>(payments);
+  const seniatInvoicesRef = useRef<FacturaElectronicaSeniat[]>(seniatInvoices);
+  const patientsRef = useRef<Patient[]>(patients);
+
+  useEffect(() => {
+    chargesRef.current = charges;
+  }, [charges]);
+
+  useEffect(() => {
+    folioCountersRef.current = folioCounters;
+  }, [folioCounters]);
+
+  useEffect(() => {
+    paymentsRef.current = payments;
+  }, [payments]);
+
+  useEffect(() => {
+    seniatInvoicesRef.current = seniatInvoices;
+  }, [seniatInvoices]);
+
+  useEffect(() => {
+    patientsRef.current = patients;
+  }, [patients]);
+
   const showToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3500);
   };
 
   // Sync to LocalStorage safely
+  useEffect(() => {
+    safeStorageSet('dentalcloud_charges', JSON.stringify(charges));
+  }, [charges]);
+
+  useEffect(() => {
+    safeStorageSet('dentalcloud_folio_counters', JSON.stringify(folioCounters));
+  }, [folioCounters]);
+
   useEffect(() => {
     safeStorageSet('dentalcloud_installment_plans', JSON.stringify(installmentPlans));
   }, [installmentPlans]);
@@ -876,6 +928,63 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, [patients, selectedPatientId]);
 
   // Actions
+  // Identificador estable de clínica: aísla las claves del ledger y deja el modelo
+  // listo para multi-sede sin cambiar la forma de los datos.
+  const clinicId = clinicConfig.clinicId || 'clinica-principal';
+
+  /**
+   * Reserva un folio con el contador en memoria (ref), de modo que dos llamadas
+   * consecutivas en el mismo render nunca reciban el mismo número.
+   */
+  const reserveFolio = (
+    prefix: Parameters<typeof reserveNextFolio>[1],
+    existingFolios: string[] = [],
+    year?: number
+  ) => {
+    const reservation = reserveNextFolio(
+      folioCountersRef.current,
+      prefix,
+      existingFolios,
+      year
+    );
+    folioCountersRef.current = reservation.counters;
+    setFolioCounters(reservation.counters);
+    return reservation;
+  };
+
+  /**
+   * Registra un cargo una única vez y devuelve si era nuevo. Usa la ref para
+   * que un doble clic no dependa del ciclo de render de React.
+   */
+  const commitCharge = (input: Parameters<typeof registerCharge>[1]) => {
+    const ledger = registerCharge(chargesRef.current, input);
+    if (ledger.isNew) {
+      chargesRef.current = ledger.charges;
+      setCharges(ledger.charges);
+    }
+    return ledger;
+  };
+
+  /**
+   * Aplica un delta contable en centavos sobre el paciente y mantiene la ref
+   * sincronizada, para que operaciones encadenadas no lean un saldo obsoleto.
+   */
+  const applyPatientAccounting = (
+    patientId: string,
+    balanceDeltaCents: number,
+    billedDeltaCents = 0
+  ) => {
+    patientsRef.current = patientsRef.current.map(p => {
+      if (p.id !== patientId) return p;
+      return {
+        ...p,
+        balance: fromCents(Math.max(0, toCents(p.balance) + balanceDeltaCents)),
+        totalBilled: fromCents(Math.max(0, toCents(p.totalBilled) + billedDeltaCents))
+      };
+    });
+    setPatients(patientsRef.current);
+  };
+
   const updateAppointmentStatus = (id: string, status: AppointmentStatus) => {
     setAppointments(prev =>
       prev.map(apt => {
@@ -1144,6 +1253,36 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     });
   };
 
+  /**
+   * Finaliza un hallazgo del odontograma cargándolo UNA sola vez.
+   * Devuelve `false` si el cargo ya existía, para que la vista no refleje saldo de nuevo.
+   */
+  const finalizeOdontogramTooth = (
+    patientId: string,
+    toothNumber: number,
+    treatmentName: string,
+    price: number
+  ): boolean => {
+    const sourceId = `${patientId}::tooth-${toothNumber}`;
+    const ledger = commitCharge({
+      clinicId,
+      patientId,
+      sourceType: 'odontogram_tooth',
+      sourceId,
+      amountCents: toCents(price),
+      createdAt: new Date().toISOString()
+    });
+
+    if (!ledger.isNew) return false;
+
+    applyPatientAccounting(
+      patientId,
+      ledger.charge.amountCents,
+      ledger.charge.amountCents
+    );
+    return true;
+  };
+
   const setToothWholeStatus = (toothNumber: number, status: ToothClinicalStatus) => {
     if (!selectedPatientId) return;
     setOdontograms(prev => {
@@ -1225,50 +1364,61 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Budget Actions
   const addOdontogramItemToActiveBudget = (toothNumber: number, treatmentName: string, price: number) => {
     if (!selectedPatientId || !selectedPatient) return;
-    setBudgets(prev => {
-      const activeBudget = prev.find(b => b.patientId === selectedPatientId && b.status !== 'aprobado');
-      const newItem = {
-        id: `bi-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`,
-        toothNumber,
-        name: treatmentName,
-        category: 'Operatoria',
-        quantity: 1,
-        price,
-        discount: 0,
-        total: price
-      };
+    const itemPriceCents = toCents(price);
+    const activeBudget = budgets.find(b => b.patientId === selectedPatientId && b.status !== 'aprobado');
+    const newItem = {
+      id: `bi-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`,
+      toothNumber,
+      name: treatmentName,
+      category: 'Operatoria',
+      quantity: 1,
+      price: fromCents(itemPriceCents),
+      discount: 0,
+      total: fromCents(itemPriceCents)
+    };
 
-      if (activeBudget) {
-        const updatedItems = [...activeBudget.items, newItem];
-        const newTotal = updatedItems.reduce((acc, curr) => acc + curr.total, 0);
-        return prev.map(b => b.id === activeBudget.id ? {
-          ...b,
-          items: updatedItems,
-          subtotal: newTotal,
-          total: newTotal
-        } : b);
-      } else {
-        // Create new draft budget
-        const newBudget: Budget = {
-          id: `bud-${Date.now()}`,
-          folio: `PRE-2026-00${prev.length + 1}`,
-          patientId: selectedPatientId,
-          patientName: selectedPatient.name,
-          date: new Date().toISOString().split('T')[0],
-          validUntil: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-          doctorName: resolveFallbackDoctorName(doctors, activeDoctor, clinicConfig.clinicName),
-          items: [newItem],
-          subtotal: price,
-          discountTotal: 0,
-          tax: 0,
-          total: price,
-          status: 'borrador',
-          notes: 'Presupuesto vinculado directamente desde el Odontograma clínico.'
-        };
-        return [newBudget, ...prev];
-      }
-    });
-    showToast(`Añadido al Presupuesto: Pz ${toothNumber} ($${price})`);
+    if (activeBudget) {
+      const updatedItems = [...activeBudget.items, newItem];
+      const totals = updatedItems.reduce(
+        (acc, curr) => {
+          const line = lineAmountsCents(toCents(curr.price), curr.quantity, curr.discount);
+          return {
+            subtotalCents: acc.subtotalCents + line.grossCents,
+            discountCents: acc.discountCents + line.discountCents,
+            totalCents: acc.totalCents + line.totalCents
+          };
+        },
+        { subtotalCents: 0, discountCents: 0, totalCents: 0 }
+      );
+      setBudgets(prev => prev.map(b => b.id === activeBudget.id ? {
+        ...b,
+        items: updatedItems,
+        subtotal: fromCents(totals.subtotalCents),
+        discountTotal: fromCents(totals.discountCents),
+        total: fromCents(totals.totalCents)
+      } : b));
+    } else {
+      // Create new draft budget: folio desde el contador persistente, no desde prev.length.
+      const reservation = reserveFolio('PRE', budgets.map(b => b.folio));
+      const newBudget: Budget = {
+        id: `bud-${Date.now()}`,
+        folio: reservation.folio,
+        patientId: selectedPatientId,
+        patientName: selectedPatient.name,
+        date: new Date().toISOString().split('T')[0],
+        validUntil: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+        doctorName: resolveFallbackDoctorName(doctors, activeDoctor, clinicConfig.clinicName),
+        items: [newItem],
+        subtotal: fromCents(itemPriceCents),
+        discountTotal: 0,
+        tax: 0,
+        total: fromCents(itemPriceCents),
+        status: 'borrador',
+        notes: 'Presupuesto vinculado directamente desde el Odontograma clínico.'
+      };
+      setBudgets(prev => [newBudget, ...prev]);
+    }
+    showToast(`Añadido al Presupuesto: Pz ${toothNumber} ($${fromCents(itemPriceCents)})`);
   };
 
   const updateRates = (
@@ -1375,7 +1525,8 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const addBudget = (budgetData: Omit<Budget, 'id' | 'folio'>): Budget => {
     const id = `bud-${Date.now()}`;
-    const folio = String(budgets.length + 9047).padStart(7, '0');
+    const reservation = reserveFolio('PRE', budgets.map(b => b.folio));
+    const folio = reservation.folio;
     const newBudget: Budget = {
       ...budgetData,
       id,
@@ -1398,12 +1549,18 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const newPrice = fields.price !== undefined ? fields.price : (targetItem?.price ?? 0);
     const newDiscount = fields.discount !== undefined ? fields.discount : (targetItem?.discount ?? 0);
     const newQty = fields.quantity !== undefined ? fields.quantity : (targetItem?.quantity ?? 1);
-    const discAmount = (newPrice * newQty * newDiscount) / 100;
-    const computedTotal = Math.round(((newPrice * newQty) - discAmount) * 100) / 100;
+    const computedTotalCents = lineTotalCents(toCents(newPrice), newQty, newDiscount);
+    const computedTotal = fromCents(computedTotalCents);
     const nextStatus = fields.status !== undefined ? fields.status : targetItem?.status;
     const wasFinalized = targetItem?.status === 'finalizado' || targetItem?.status === 'realizado';
     const isNowFinalized = nextStatus === 'finalizado' || nextStatus === 'realizado';
-    const shouldAutomateFinalization = Boolean(targetBudget && targetItem && isNowFinalized && !wasFinalized);
+    // Solo se automatiza el alta cuando la transición es real Y el cargo no existe todavía.
+    const alreadyCharged = Boolean(
+      targetItem && hasChargeForSource(charges, clinicId, 'budget_item', targetItem.id)
+    );
+    const shouldAutomateFinalization = Boolean(
+      targetBudget && targetItem && isNowFinalized && !wasFinalized && !alreadyCharged
+    );
 
     setBudgets(prev => prev.map(b => {
       if (b.id !== budgetId) return b;
@@ -1412,7 +1569,6 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         const p = fields.price !== undefined ? fields.price : it.price;
         const d = fields.discount !== undefined ? fields.discount : it.discount;
         const q = fields.quantity !== undefined ? fields.quantity : it.quantity;
-        const t = Math.round(((p * q) - ((p * q * d) / 100)) * 100) / 100;
         return {
           ...it,
           ...fields,
@@ -1420,20 +1576,29 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           price: p,
           discount: d,
           quantity: q,
-          total: t
+          total: fromCents(lineTotalCents(toCents(p), q, d))
         };
       });
 
-      const newSubtotal = updatedItems.reduce((acc, i) => acc + (i.price * i.quantity), 0);
-      const newDiscountTotal = updatedItems.reduce((acc, i) => acc + ((i.price * i.quantity * i.discount) / 100), 0);
-      const newTotal = newSubtotal - newDiscountTotal;
+      // Totales del presupuesto en centavos: un único redondeo por línea.
+      const totals = updatedItems.reduce(
+        (acc, i) => {
+          const line = lineAmountsCents(toCents(i.price), i.quantity, i.discount);
+          return {
+            subtotalCents: acc.subtotalCents + line.grossCents,
+            discountCents: acc.discountCents + line.discountCents,
+            totalCents: acc.totalCents + line.totalCents
+          };
+        },
+        { subtotalCents: 0, discountCents: 0, totalCents: 0 }
+      );
 
       return {
         ...b,
         items: updatedItems,
-        subtotal: newSubtotal,
-        discountTotal: newDiscountTotal,
-        total: newTotal
+        subtotal: fromCents(totals.subtotalCents),
+        discountTotal: fromCents(totals.discountCents),
+        total: fromCents(totals.totalCents)
       };
     }));
 
@@ -1445,6 +1610,21 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         targetBudget.doctorName ||
         resolveFallbackDoctorName(doctors, activeDoctor, clinicConfig.clinicName);
       const procedureFull = `${targetItem.name}${targetItem.toothNumber ? ` - Pieza #${targetItem.toothNumber}` : ''}`;
+
+      // El ledger decide: si la clave natural ya existía, no se vuelve a cargar nada.
+      const ledger = commitCharge({
+        clinicId,
+        patientId: targetBudget.patientId,
+        sourceType: 'budget_item',
+        sourceId: targetItem.id,
+        amountCents: computedTotalCents,
+        createdAt: new Date().toISOString()
+      });
+
+      if (!ledger.isNew) {
+        showToast(`"${procedureFull}" ya estaba cargado: no se duplica la deuda del paciente`);
+        return;
+      }
 
       addSecuenciaTratamiento({
         patientId: targetBudget.patientId,
@@ -1470,16 +1650,11 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         doctorName: doctorFinal
       });
 
-      setPatients(prev => prev.map(p => {
-        if (p.id === targetBudget.patientId) {
-          return {
-            ...p,
-            balance: p.balance + computedTotal,
-            totalBilled: p.totalBilled + computedTotal
-          };
-        }
-        return p;
-      }));
+      applyPatientAccounting(
+        targetBudget.patientId,
+        computedTotalCents,
+        computedTotalCents
+      );
 
       showToast(`"${procedureFull}" finalizado: agregado automáticamente a Secuencia de Ttos (editable) y Cuentas por Cobrar`);
     } else {
@@ -1507,18 +1682,32 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }));
 
     if (targetBudget && status === 'finalizado') {
-      const unfinalizedItems = targetBudget.items.filter(
-        it => it.status !== 'finalizado' && it.status !== 'realizado'
-      );
-      let addedBalance = 0;
+      // Se revisan todos los ítems: el ledger evita duplicados y también repara
+      // datos heredados que quedaron marcados como finalizados sin cargo asociado.
+      const billableItems = targetBudget.items;
 
-      unfinalizedItems.forEach(it => {
+      // Cada ítem se carga a través del ledger: si ya existía, no se duplica.
+      const newCharges: ChargeRecord[] = [];
+
+      for (const it of billableItems) {
         const procFull = `${it.name}${it.toothNumber ? ` - Pieza #${it.toothNumber}` : ''}`;
         const docName =
           it.doctor ||
           targetBudget.doctorName ||
           resolveFallbackDoctorName(doctors, activeDoctor, clinicConfig.clinicName);
-        addedBalance += it.total;
+
+        const registered = commitCharge({
+          clinicId,
+          patientId: targetBudget.patientId,
+          sourceType: 'budget_item',
+          sourceId: it.id,
+          amountCents: lineTotalCents(toCents(it.price), it.quantity, it.discount),
+          createdAt: new Date().toISOString()
+        });
+
+        if (!registered.isNew) continue;
+
+        newCharges.push(registered.charge);
 
         addSecuenciaTratamiento({
           patientId: targetBudget.patientId,
@@ -1540,34 +1729,21 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           patientId: targetBudget.patientId,
           patientName: targetBudget.patientName,
           treatmentName: procFull,
-          amountUsd: it.total,
+          amountUsd: fromCents(registered.charge.amountCents),
           doctorName: docName
         });
-      });
-
-      if (addedBalance > 0) {
-        setPatients(prev => prev.map(p => {
-          if (p.id === targetBudget.patientId) {
-            return {
-              ...p,
-              balance: p.balance + addedBalance,
-              totalBilled: p.totalBilled + addedBalance
-            };
-          }
-          return p;
-        }));
+      }
+      if (newCharges.length > 0) {
+        const addedBalanceCents = newCharges.reduce((acc, c) => acc + c.amountCents, 0);
+        applyPatientAccounting(
+          targetBudget.patientId,
+          addedBalanceCents,
+          addedBalanceCents
+        );
       }
     } else if (targetBudget && (status === 'aprobado' || status === 'tratamiento') && targetBudget.status !== 'aprobado' && targetBudget.status !== 'tratamiento') {
-      setPatients(prev => prev.map(p => {
-        if (p.id === targetBudget.patientId) {
-          return {
-            ...p,
-            balance: p.balance + targetBudget.total,
-            totalBilled: p.totalBilled + targetBudget.total
-          };
-        }
-        return p;
-      }));
+      // La aprobación NO carga saldo: el cargo nace cuando el tratamiento se finaliza.
+      // Así "Aceptar y Facturar" + finalizar ítem no suma dos veces la misma deuda.
     }
 
     showToast(`Estatus de Presupuesto: ${status.toUpperCase()}`);
@@ -1575,25 +1751,41 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Payment Recording
   const recordPayment = (paymentData: Omit<PaymentReceipt, 'id' | 'receiptNumber'>): PaymentReceipt => {
-    const id = `pay-${Date.now()}`;
-    const receiptNumber = `REC-2026-0${payments.length + 200}`;
+    const yearStr = (paymentData.date || new Date().toISOString().split('T')[0]).slice(0, 4);
+
+    // Idempotencia: el mismo cobro (misma fuente natural) no se descuenta dos veces.
+    const duplicate = paymentsRef.current.find(p => {
+      if (p.patientId !== paymentData.patientId) return false;
+      if (paymentData.idempotencyKey) {
+        return p.idempotencyKey === paymentData.idempotencyKey;
+      }
+      return Boolean(
+        paymentData.treatmentRefId && p.treatmentRefId === paymentData.treatmentRefId
+      );
+    });
+    if (duplicate) {
+      showToast(`Este cobro ya estaba registrado (${duplicate.receiptNumber})`);
+      return duplicate;
+    }
+
+    const reservation = reserveFolio(
+      'REC',
+      paymentsRef.current.map(p => p.receiptNumber),
+      Number(yearStr)
+    );
+
+    const id = `pay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const receiptNumber = reservation.folio;
     const newReceipt: PaymentReceipt = {
       ...paymentData,
       id,
       receiptNumber
     };
-    setPayments(prev => [newReceipt, ...prev]);
+    paymentsRef.current = [newReceipt, ...paymentsRef.current];
+    setPayments(paymentsRef.current);
 
-    // Deduct patient balance
-    setPatients(prev => prev.map(p => {
-      if (p.id === paymentData.patientId) {
-        return {
-          ...p,
-          balance: Math.max(0, p.balance - paymentData.amount)
-        };
-      }
-      return p;
-    }));
+    // El saldo se reduce en centavos y nunca queda negativo.
+    applyPatientAccounting(paymentData.patientId, -toCents(paymentData.amount));
 
     showToast(`Pago de $${paymentData.amount} registrado (${receiptNumber})`);
     return newReceipt;
@@ -1602,8 +1794,15 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const registerCashClosing = (
     recordData: Omit<CashClosingRecord, 'id' | 'folio' | 'createdAt'>
   ): CashClosingRecord => {
+    const yearStr = new Date().toISOString().slice(0, 4);
+    const reservation = reserveFolio(
+      'CIE',
+      cashClosings.map(c => c.folio),
+      Number(yearStr)
+    );
+
     const id = `close-${Date.now()}`;
-    const folio = `CIE-2026-${String(cashClosings.length + 1).padStart(3, '0')}`;
+    const folio = reservation.folio;
     const now = new Date();
     const createdAt = `${now.toISOString().split('T')[0]} ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
     const created: CashClosingRecord = {
@@ -1631,7 +1830,13 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Prescriptions & Vademecum
   const addPrescription = (prescriptionData: Omit<MedicalPrescription, 'id' | 'folio'>): MedicalPrescription => {
     const id = `rx-${Date.now()}`;
-    const folio = `REC-2026-00${prescriptions.length + 40}`;
+    const yearStr = new Date().toISOString().slice(0, 4);
+    const reservation = reserveFolio(
+      'RX',
+      prescriptions.map(p => p.folio),
+      Number(yearStr)
+    );
+    const folio = reservation.folio;
     const newRx: MedicalPrescription = {
       ...prescriptionData,
       id,
@@ -1668,7 +1873,13 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Consents
   const saveConsent = (consentData: Omit<InformedConsent, 'id' | 'folio'>): InformedConsent => {
     const id = `con-${Date.now()}`;
-    const folio = `CI-2026-00${consents.length + 25}`;
+    const yearStr = new Date().toISOString().slice(0, 4);
+    const reservation = reserveFolio(
+      'CI',
+      consents.map(c => c.folio),
+      Number(yearStr)
+    );
+    const folio = reservation.folio;
     const newConsent: InformedConsent = {
       ...consentData,
       id,
@@ -1908,52 +2119,91 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   // Facturación Electrónica SENIAT Handler
-  const emitFacturaSeniat = (invoiceData: Omit<FacturaElectronicaSeniat, 'id' | 'invoiceNumber' | 'controlNumber' | 'qrCodeUrl' | 'digitalSignatureHash'>): FacturaElectronicaSeniat => {
-    const invoiceSeq = seniatInvoices.length + 4290;
-    const controlSeq = seniatInvoices.length + 3419;
-    const invoiceNumber = `FACT-${String(invoiceSeq).padStart(8, '0')}`;
-    const controlNumber = `00-${String(controlSeq).padStart(6, '0')}`;
-    const hash = 'SENIAT-' + Math.random().toString(36).substring(2, 10).toUpperCase() + '-' + Date.now().toString(36).toUpperCase();
-    const qrData = `SENIAT|RIF:J-31298456-0|FACT:${invoiceNumber}|CTRL:${controlNumber}|MONTO_BS:${invoiceData.totalBs.toFixed(2)}|IGTF_BS:${invoiceData.igtfAmountBs.toFixed(2)}|FECHA:${invoiceData.date}`;
-    const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(qrData)}`;
+  const emitFacturaSeniat = (invoiceData: Omit<FacturaElectronicaSeniat, 'id' | 'invoiceNumber' | 'controlNumber' | 'qrCodePayload' | 'digitalSignatureHash'>): FacturaElectronicaSeniat => {
+    // La misma fuente (tratamientos ya facturados) no genera una segunda factura
+    // ni vuelve a descontar saldo; un doble clic devuelve la factura existente.
+    const requestedSourceKeys = invoiceData.sourceKeys
+      ? invoiceData.sourceKeys
+      : invoiceData.sourceKey
+        ? [invoiceData.sourceKey]
+        : [];
+    if (requestedSourceKeys.length > 0) {
+      const existing = seniatInvoicesRef.current.find(inv => {
+        const issuedKeys = inv.sourceKeys ?? (inv.sourceKey ? [inv.sourceKey] : []);
+        return (
+          inv.patientId === invoiceData.patientId &&
+          requestedSourceKeys.some(key => issuedKeys.includes(key))
+        );
+      });
+      if (existing) {
+        showToast(`Estos tratamientos ya fueron facturados (${existing.invoiceNumber})`);
+        return existing;
+      }
+    }
 
+    const invoiceReservation = reserveFolio(
+      'FACT',
+      seniatInvoicesRef.current.map(inv => inv.invoiceNumber)
+    );
+    const controlReservation = reserveFolio(
+      'CTRL',
+      seniatInvoicesRef.current.map(inv => inv.controlNumber)
+    );
+
+    const invoiceNumber = invoiceReservation.folio;
+    const controlNumber = controlReservation.folio;
+    const hash = 'SENIAT-' + Math.random().toString(36).substring(2, 10).toUpperCase() + '-' + Date.now().toString(36).toUpperCase();
+    // El payload se guarda como texto: el QR se dibuja en el render, sin peticiones externas.
+    const qrCodePayload = `SENIAT|RIF:${clinicConfig.rif || 'J-31298456-0'}|FACT:${invoiceNumber}|CTRL:${controlNumber}|MONTO_BS:${invoiceData.totalBs.toFixed(2)}|IGTF_BS:${invoiceData.igtfAmountBs.toFixed(2)}|FECHA:${invoiceData.date}`;
+
+    const invoiceId = `inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newInvoice: FacturaElectronicaSeniat = {
       ...invoiceData,
-      id: `inv-${Date.now()}`,
+      id: invoiceId,
       invoiceNumber,
       controlNumber,
-      qrCodeUrl,
+      qrCodePayload,
       digitalSignatureHash: hash
     };
 
-    setSeniatInvoices(prev => [newInvoice, ...prev]);
+    seniatInvoicesRef.current = [newInvoice, ...seniatInvoicesRef.current];
+    setSeniatInvoices(seniatInvoicesRef.current);
 
-    // Deduct patient balance
-    setPatients(prev => prev.map(p => {
-      if (p.id === invoiceData.patientId) {
-        return {
-          ...p,
-          balance: Math.max(0, p.balance - invoiceData.subtotalUsd)
-        };
-      }
-      return p;
-    }));
+    // La factura cubre el saldo pendiente del paciente y registra UN solo pago por ese monto.
+    // El descuento de saldo se hace aquí una única vez; registrar un recibo manual del mismo
+    // concepto ya no vuelve a descontar (ver recordPayment con idempotencia por referencia).
+    const appliedCents = Math.min(
+      toCents(invoiceData.subtotalUsd),
+      toCents(patientsRef.current.find(p => p.id === invoiceData.patientId)?.balance ?? 0)
+    );
 
-    // Record corresponding payment receipt in cash ledger
-    const payRec: PaymentReceipt = {
-      id: `pay-${Date.now()}`,
-      receiptNumber: `REC-${invoiceNumber}`,
-      patientId: invoiceData.patientId,
-      patientName: invoiceData.patientName,
-      date: invoiceData.date,
-      amount: invoiceData.subtotalUsd,
-      method: invoiceData.paymentBreakdown.divisaPayments.length > 0 ? 'efectivo' : 'pago_movil',
-      reference: controlNumber,
-      concept: `Factura Fiscal SENIAT ${invoiceNumber} (${invoiceData.items.length} tratamientos)`,
-      cashierName: invoiceData.doctorName,
-      notes: `Factura Electrónica SENIAT Control N° ${controlNumber} - IGTF: $${invoiceData.igtfAmountUsd.toFixed(2)}`
-    };
-    setPayments(prev => [payRec, ...prev]);
+    if (appliedCents > 0) {
+      applyPatientAccounting(invoiceData.patientId, -appliedCents);
+
+      // Recibo con folio consecutivo propio y clave idempotente ligada a la factura.
+      const receiptReservation = reserveFolio(
+        'REC',
+        paymentsRef.current.map(p => p.receiptNumber),
+        Number(invoiceData.date.slice(0, 4))
+      );
+      const payRec: PaymentReceipt = {
+        id: `pay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        receiptNumber: receiptReservation.folio,
+        patientId: invoiceData.patientId,
+        patientName: invoiceData.patientName,
+        date: invoiceData.date,
+        amount: fromCents(appliedCents),
+        method: invoiceData.paymentBreakdown.divisaPayments.length > 0 ? 'efectivo' : 'pago_movil',
+        reference: controlNumber,
+        concept: `Factura Fiscal SENIAT ${invoiceNumber} (${invoiceData.items.length} tratamientos)`,
+        cashierName: invoiceData.doctorName,
+        idempotencyKey: `invoice:${invoiceId}`,
+        treatmentRefId: `invoice:${invoiceId}`,
+        notes: `Factura Electrónica SENIAT Control N° ${controlNumber} - IGTF: $${invoiceData.igtfAmountUsd.toFixed(2)}`
+      };
+      paymentsRef.current = [payRec, ...paymentsRef.current];
+      setPayments(paymentsRef.current);
+    }
 
     showToast(`Factura Electrónica SENIAT ${invoiceNumber} emitida con éxito`);
     return newInvoice;
@@ -1962,11 +2212,14 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Expense Handlers
   const addExpense = (expenseData: Omit<ClinicExpense, 'id'>): ClinicExpense => {
     const yearStr = (expenseData.date || new Date().toISOString().split('T')[0]).slice(0, 4) || '2026';
-    const nextSeq = expenses.length + 1;
+    const explicitFolio = expenseData.receiptFolio?.trim();
+    const reservation = explicitFolio
+      ? null
+      : reserveFolio('CE', expenses.map(e => e.receiptFolio || ''), Number(yearStr));
     const newExp: ClinicExpense = {
       ...expenseData,
-      id: `exp-${Date.now()}`,
-      receiptFolio: expenseData.receiptFolio?.trim() || `CE-${yearStr}-${String(nextSeq).padStart(4, '0')}`
+      id: `exp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      receiptFolio: explicitFolio || reservation!.folio
     };
     setExpenses(prev => [newExp, ...prev]);
     showToast(`Gasto "${newExp.description}" registrado (${newExp.receiptFolio})`);
@@ -2126,13 +2379,14 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Pending Checkout & Treatment Integration
   const addPendingCheckoutItem = (item: { patientId: string; patientName: string; treatmentName: string; amountUsd: number; doctorName: string }) => {
+    const amountCents = toCents(item.amountUsd);
     const newItem = {
-      id: `pco-${Date.now()}`,
+      id: `pco-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       patientId: item.patientId,
       patientName: item.patientName,
       treatmentName: item.treatmentName,
-      amountUsd: item.amountUsd,
-      amountBs: item.amountUsd * exchangeRate,
+      amountUsd: fromCents(amountCents),
+      amountBs: fromCents(Math.round(amountCents * exchangeRate)),
       doctorName: item.doctorName,
       date: new Date().toISOString().split('T')[0]
     };
@@ -2821,6 +3075,7 @@ _${brandDisplay.toUpperCase()} · Salud y Estética Dental Integral_
       setToothWholeStatus,
       setMultipleTeethWholeStatus,
       setToothStatusSequence,
+      finalizeOdontogramTooth,
       clearTooth,
       getToothCondition,
       exchangeRate,

@@ -440,7 +440,10 @@ export interface PaymentReceipt {
   patientId: string;
   patientName: string;
   budgetId?: string;
+  /** Fuente natural del cobro (tratamiento, ítem de presupuesto, factura...). */
   treatmentRefId?: string;
+  /** Clave idempotente: evita descontar dos veces el mismo cobro. */
+  idempotencyKey?: string;
   date: string;
   amount: number;
   currencyType?: 'BS' | 'USD' | 'EUR' | 'USDT';
@@ -647,7 +650,11 @@ export interface FacturaElectronicaSeniat {
     bsPayments: Array<{ method: string; amountBs: number; amountUsd: number; bank: string; reference: string }>;
     divisaPayments: Array<{ method: string; amountUsd: number; bank: string; reference: string }>;
   };
-  qrCodeUrl: string;
+  qrCodePayload: string;
+  /** Clave natural de la operación facturada, para no emitir/descontar dos veces. */
+  sourceKey?: string;
+  /** Claves de cada tratamiento incluido, para impedir facturarlo dos veces. */
+  sourceKeys?: string[];
   digitalSignatureHash: string;
 }
 
@@ -822,6 +829,7 @@ export interface DoctorLiquidation {
 }
 
 export interface ClinicConfig {
+  clinicId?: string;
   clinicName: string;
   rif: string;
   phone: string;

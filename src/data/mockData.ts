@@ -596,6 +596,7 @@ export const INITIAL_BLOCKED_SLOTS: BlockedSlot[] = [
 export const INITIAL_LIQUIDATIONS: DoctorLiquidation[] = [];
 
 export const DEFAULT_CLINIC_CONFIG: ClinicConfig = {
+  clinicId: 'clinica-principal',
   clinicName: CLINIC_BRAND_NAME,
   rif: 'J-31298456-0',
   phone: '0212-6830229 / 0426-4042305',

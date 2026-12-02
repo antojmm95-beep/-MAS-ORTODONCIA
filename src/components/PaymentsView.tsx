@@ -303,6 +303,8 @@ export const PaymentsView: React.FC = () => {
       concept: isValeAbono ? `[VALE/ABONO] ${concept}` : concept,
       cashierName: doctorName,
       isAbonoVale: isValeAbono,
+      treatmentRefId: activeCheckoutItemId || undefined,
+      idempotencyKey: activeCheckoutItemId ? `checkout:${activeCheckoutItemId}` : undefined,
       notes: `Registrado en Caja - Tasa: ${exchangeRate.toFixed(2)} Bs/$ ${isValeAbono ? '(Vale / Abono parcial)' : ''}`
     });
 

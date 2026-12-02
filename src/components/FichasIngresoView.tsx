@@ -22,6 +22,7 @@ import {
   decodeQrPatientTransferPayload,
   resolvePublicQrOrigin
 } from '../utils/qrIntakeMode';
+import { buildQrDataUrl } from '../utils/qrCode';
 
 export const FichasIngresoView: React.FC = () => {
   const {
@@ -78,7 +79,7 @@ export const FichasIngresoView: React.FC = () => {
     undefined,
     clinicConfig.publicQrBaseUrl
   );
-  const qrImgUrl = `https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(shareUrl)}`;
+  const qrImgUrl = buildQrDataUrl(shareUrl, { width: 160, margin: 1 });
 
   const handleSavePublicQrBase = () => {
     const trimmed = publicUrlDraft.trim();

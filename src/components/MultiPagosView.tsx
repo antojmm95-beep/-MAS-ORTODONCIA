@@ -1,6 +1,8 @@
 import React, { useState, useMemo } from 'react';
 import { useDental } from '../context/DentalContext';
 import { FacturaElectronicaSeniat } from '../types/dental';
+import { buildQrDataUrl } from '../utils/qrCode';
+import { toCents, fromCents } from '../utils/money';
 import { EmptyPatientState } from './EmptyPatientState';
 import { 
   Check, 
@@ -104,24 +106,30 @@ export const MultiPagosView: React.FC = () => {
   const [sinIgtf, setSinIgtf] = useState(false);
   const [activeSeniatInvoice, setActiveSeniatInvoice] = useState<FacturaElectronicaSeniat | null>(null);
 
-  // Calculations
+  // Calculations (centavos exactos; se convierte a decimal solo para mostrar/enviar)
   const selectedTreatments = treatments.filter(t => t.selected);
-  const totalTtosUsd = selectedTreatments.reduce((acc, t) => acc + t.saldo, 0);
-  const totalTtosBs = totalTtosUsd * exchangeRate;
+  const totalTtosCents = selectedTreatments.reduce((acc, t) => acc + toCents(t.saldo), 0);
+  const totalTtosUsd = fromCents(totalTtosCents);
+  const totalTtosBs = fromCents(Math.round(totalTtosCents * exchangeRate));
 
-  const totalPaidBs = bsPayments.reduce((acc, r) => acc + (Number(r.monto) || 0), 0);
-  const totalPaidBsInDivisa = totalPaidBs / (exchangeRate || 1);
+  const totalPaidBsCents = bsPayments.reduce((acc, r) => acc + toCents(Number(r.monto) || 0), 0);
+  const totalPaidBs = fromCents(totalPaidBsCents);
+  const totalPaidBsInDivisaCents = Math.round(totalPaidBsCents / (exchangeRate || 1));
+  const totalPaidBsInDivisa = fromCents(totalPaidBsInDivisaCents);
 
-  const totalPaidDivisa = divisaPayments.reduce((acc, r) => acc + (Number(r.monto) || 0), 0);
-  const totalPaidDivisaInBs = totalPaidDivisa * exchangeRate;
+  const totalPaidDivisaCents = divisaPayments.reduce((acc, r) => acc + toCents(Number(r.monto) || 0), 0);
+  const totalPaidDivisa = fromCents(totalPaidDivisaCents);
+  const totalPaidDivisaInBs = fromCents(Math.round(totalPaidDivisaCents * exchangeRate));
 
-  const totalPaymentsUsd = totalPaidBsInDivisa + totalPaidDivisa;
-  const remainingUsd = Math.max(0, totalTtosUsd - totalPaymentsUsd);
+  const totalPaymentsUsdCents = totalPaidBsInDivisaCents + totalPaidDivisaCents;
+  const totalPaymentsUsd = fromCents(totalPaymentsUsdCents);
+  const remainingUsd = fromCents(Math.max(0, totalTtosCents - totalPaymentsUsdCents));
 
   // SENIAT IGTF (3% on payments made in foreign currency/divisas, unless sinIgtf is checked)
   const igtfRate = sinIgtf ? 0 : 3;
-  const igtfAmountUsd = sinIgtf ? 0 : (totalPaidDivisa * 0.03);
-  const igtfAmountBs = igtfAmountUsd * exchangeRate;
+  const igtfAmountCents = sinIgtf ? 0 : Math.round(totalPaidDivisaCents * 0.03);
+  const igtfAmountUsd = fromCents(igtfAmountCents);
+  const igtfAmountBs = fromCents(Math.round(igtfAmountCents * exchangeRate));
 
   const toggleSelectTreatment = (id: string) => {
     setTreatments(prev => prev.map(t => t.id === id ? { ...t, selected: !t.selected } : t));
@@ -169,31 +177,36 @@ export const MultiPagosView: React.FC = () => {
     const items = selectedTreatments.map(t => {
       const toothMatch = t.treatment.match(/(\d{2})$/);
       const toothNum = toothMatch ? parseInt(toothMatch[1]) : undefined;
+      const amountCents = toCents(t.saldo);
       return {
         description: t.treatment,
         toothNumber: toothNum,
-        amountUsd: t.saldo,
-        amountBs: t.saldo * exchangeRate,
+        amountUsd: fromCents(amountCents),
+        amountBs: fromCents(Math.round(amountCents * exchangeRate)),
         isExempt: true // Servicios odontológicos están exentos de IVA según Art. 18 Num 4 Ley IVA
       };
     });
 
     const activeBs = bsPayments.filter(p => p.monto > 0).map(p => ({
       method: p.method,
-      amountBs: p.monto,
-      amountUsd: p.monto / exchangeRate,
+      amountBs: fromCents(toCents(p.monto)),
+      amountUsd: fromCents(Math.round(toCents(p.monto) / exchangeRate)),
       bank: p.banco,
       reference: p.ref || 'REF-BS'
     }));
 
     const activeDivisas = divisaPayments.filter(p => p.monto > 0).map(p => ({
       method: p.method,
-      amountUsd: p.monto,
+      amountUsd: fromCents(toCents(p.monto)),
       bank: p.banco,
       reference: p.ref || 'USD-PAGO'
     }));
 
     const invoice = emitFacturaSeniat({
+      sourceKey: `multi-pagos:${selectedPatient.id}:${selectedTreatments.map(t => t.id).sort().join('+')}`,
+      sourceKeys: selectedTreatments.map(
+        t => `multi-pagos:${selectedPatient.id}:${t.id}`
+      ),
       date: new Date().toISOString().split('T')[0],
       time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       patientId: selectedPatient.id,
@@ -216,8 +229,8 @@ export const MultiPagosView: React.FC = () => {
       igtfRate,
       igtfAmountUsd,
       igtfAmountBs,
-      totalUsd: totalTtosUsd + igtfAmountUsd,
-      totalBs: totalTtosBs + igtfAmountBs,
+      totalUsd: fromCents(totalTtosCents + igtfAmountCents),
+      totalBs: fromCents(Math.round(totalTtosCents * exchangeRate) + Math.round(igtfAmountCents * exchangeRate)),
       exchangeRate,
       paymentBreakdown: {
         bsPayments: activeBs,
@@ -247,7 +260,7 @@ ${inv.items.map(it => `• ${it.description}: $${it.amountUsd.toFixed(2)} (Bs. $
 📊 *Tasa Oficial:* ${inv.exchangeRate.toFixed(2)} Bs/$
 
 🔗 *Comprobante Digital Fiscal Verificado SENIAT:*
-${inv.qrCodeUrl}
+${inv.qrCodePayload}
 
 _Factura Electrónica generada bajo Providencia Administrativa SENIAT para Prestaciones Médico-Odontológicas._`;
 
@@ -555,7 +568,7 @@ _Factura Electrónica generada bajo Providencia Administrativa SENIAT para Prest
               <span className="text-slate-600 dark:text-slate-400 font-sans font-medium w-28">Total Pagos:</span>
               <strong className="text-emerald-600 dark:text-emerald-400 tabular-nums">${totalPaymentsUsd.toFixed(2)} USD</strong>
               <span className="text-slate-400 font-sans">|</span>
-              <span className="text-slate-500">Bs. {(totalPaymentsUsd * exchangeRate).toLocaleString('es-VE', { maximumFractionDigits: 2 })}</span>
+              <span className="text-slate-500">Bs. {fromCents(Math.round(totalPaymentsUsdCents * exchangeRate)).toLocaleString('es-VE', { maximumFractionDigits: 2 })}</span>
             </div>
 
             <div className="flex items-center gap-3">
@@ -774,7 +787,7 @@ _Factura Electrónica generada bajo Providencia Administrativa SENIAT para Prest
               {/* Security QR & Legal Legend */}
               <div className="flex items-center gap-4 p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg">
                 <img
-                  src={activeSeniatInvoice.qrCodeUrl}
+                  src={buildQrDataUrl(activeSeniatInvoice.qrCodePayload, { width: 160, margin: 1 })}
                   alt="QR Fiscal SENIAT"
                   className="w-20 h-20 rounded border border-slate-200 dark:border-slate-700"
                 />

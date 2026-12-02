@@ -1,4 +1,5 @@
 import type { ClinicExpense, PaymentReceipt, VademecumMedication } from '../types/dental';
+import { toCents, fromCents, lineAmountsCents } from './money';
 
 export interface TestBudgetItem {
   price: number;
@@ -7,13 +8,21 @@ export interface TestBudgetItem {
 }
 
 export function calculateBudgetTotals(items: TestBudgetItem[]) {
-  const subtotal = items.reduce((acc, it) => acc + it.price * it.quantity, 0);
-  const discountTotal = items.reduce((acc, it) => acc + (it.price * it.quantity * it.discount) / 100, 0);
-  const total = subtotal - discountTotal;
+  const totals = items.reduce(
+    (acc, it) => {
+      const line = lineAmountsCents(toCents(it.price), it.quantity, it.discount);
+      return {
+        subtotalCents: acc.subtotalCents + line.grossCents,
+        discountCents: acc.discountCents + line.discountCents,
+        totalCents: acc.totalCents + line.totalCents
+      };
+    },
+    { subtotalCents: 0, discountCents: 0, totalCents: 0 }
+  );
   return {
-    subtotal: Math.round(subtotal * 100) / 100,
-    discountTotal: Math.round(discountTotal * 100) / 100,
-    total: Math.round(total * 100) / 100
+    subtotal: fromCents(totals.subtotalCents),
+    discountTotal: fromCents(totals.discountCents),
+    total: fromCents(totals.totalCents)
   };
 }
 
