@@ -6,7 +6,7 @@
     "docker-compose.yml"
   ],
   "service": "workspace",
-  "runServices": ["postgres", "minio", "minio-init", "workspace"],
+  "runServices": ["postgres", "storage", "workspace"],
   "workspaceFolder": "/workspace",
   "forwardPorts": [3000],
   "portsAttributes": {

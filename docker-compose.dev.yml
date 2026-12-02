@@ -1,9 +1,9 @@
 # Override SOLO para desarrollo local.
-# Expone PostgreSQL y MinIO en localhost para poder ejecutar `npm run dev`
-# contra servicios reales sin publicar los puertos en Internet.
+# Expone PostgreSQL y el almacenamiento S3 (RustFS) en localhost para poder
+# ejecutar `npm run dev` contra servicios reales sin publicar puertos en Internet.
 #
 # Uso:
-#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres minio minio-init
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres storage
 #   DATABASE_URL=postgres://mas_app:clave@127.0.0.1:55432/mas_ortodoncia \
 #   S3_ENDPOINT=http://127.0.0.1:19000 ... npm run dev
 services:
@@ -11,7 +11,7 @@ services:
     ports:
       - "127.0.0.1:55432:5432"
 
-  minio:
+  storage:
     ports:
       - "127.0.0.1:19000:9000"
       - "127.0.0.1:19001:9001"

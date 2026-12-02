@@ -15,10 +15,10 @@ archivo explica el diseño y el porqué de cada decisión.
 ## 1. Arquitectura implementada
 
 ```
-                 Internet (HTTPS)
+                 Internet (HTTPS)                     ← solo con dominio
                         │
            ┌────────────▼─────────────┐
-           │  Caddy 2 (TLS automático)│   único servicio con puertos públicos
+           │  Caddy 2 (perfil `tls`)  │
            └────────────┬─────────────┘
                         │ red interna Docker
            ┌────────────▼─────────────────────┐
@@ -28,22 +28,46 @@ archivo explica el diseño y el porqué de cada decisión.
         ┌───────────────┴───────────────┐
         │                               │
 ┌───────▼────────┐            ┌─────────▼──────────┐
-│  postgres:16   │            │  minio (S3)        │
+│  postgres:16   │            │  storage (RustFS)  │
 │  datos + ledger│            │  binarios privados │
 └────────────────┘            └────────────────────┘
 ```
 
 Componentes en `docker-compose.yml`:
 
-| Servicio | Imagen | Puertos | Función |
-|---|---|---|---|
-| `caddy` | `caddy:2-alpine` | 80, 443 | HTTPS automático, reverse proxy |
-| `app` | build local (`Dockerfile`) | `127.0.0.1:3000` | SPA + API |
-| `postgres` | `postgres:16-alpine` | ninguno | Datos clínicos y contables |
-| `minio` | `minio/minio` | ninguno | Bucket privado de binarios |
-| `minio-init` | `minio/mc` | — | Crea el bucket en el primer arranque |
+| Servicio | Imagen | Puertos | Perfil | Función |
+|---|---|---|---|---|
+| `app` | build local (`Dockerfile`) | `${APP_BIND_IP}:${APP_PORT}` | — | SPA + API |
+| `postgres` | `postgres:16-alpine` | ninguno | — | Datos clínicos y contables |
+| `storage` | `rustfs/rustfs` | ninguno | — | Almacenamiento S3 privado |
+| `caddy` | `caddy:2-alpine` | 80, 443 | `tls` | HTTPS automático |
+| `pgadmin` | `dpage/pgadmin4:8` | `127.0.0.1:5050` | `tools` | Administración visual de la BD |
 
-**Solo Caddy publica puertos.** Verificado con `docker compose config`.
+**Solo Caddy publica puertos al exterior**, y solo si se levanta con
+`--profile tls`. Postgres y storage nunca salen de la red interna.
+
+### Por qué RustFS y no MinIO
+
+MinIO **retiró sus imágenes de Docker Hub** (`minio/minio` y `minio/mc` dejan de
+existir; `quay.io/minio/*` exige autenticación). Un `docker compose up` en un
+VPS limpio fallaba con `pull access denied`. RustFS es compatible con la API S3
+al 100 %, se descarga libremente y la app no necesitó cambios de código: solo el
+endpoint.
+
+El bucket lo crea la propia app al arrancar (`HeadBucket` → `CreateBucket`), así
+que se eliminó el contenedor de inicialización que usaba `mc`.
+
+### Dos escenarios de despliegue
+
+| | Sin dominio (pruebas) | Con dominio (producción) |
+|---|---|---|
+| Comando | `docker compose up -d` | `docker compose --profile tls up -d` |
+| Acceso | `http://IP:3000` | `https://dominio` |
+| Cifrado | ❌ HTTP plano | ✅ TLS |
+
+Sin dominio, Caddy no sirve: **Let's Encrypt no emite certificados para IPs**.
+La app se expone con `APP_BIND_IP=0.0.0.0`, y conviene saber que la clave viaja
+sin cifrar. Para pruebas es aceptable; para datos de pacientes, no.
 
 ---
 
@@ -81,7 +105,7 @@ Donde la integridad importa, hay tablas de verdad:
 | `revoked_tokens` | Revocación de sesión persistente (sobrevive reinicios) |
 | `login_attempts` | Límite de intentos por cuenta e IP, con backoff |
 | `folio_counters` | Correlativos que solo avanzan (`GREATEST`) |
-| `file_objects` | Metadatos de binarios (`created_by`, checksum, clave en MinIO) |
+| `file_objects` | Metadatos de binarios (`created_by`, checksum, clave en el storage) |
 | `audit_log` | Historial: quién creó/editó/borró/cobró, con `user_id`, `entity`, `entity_id` |
 | `intake_tokens` | Tokens del kiosco QR, con `created_by` real |
 | `schema_migrations` | Checksum de cada migración aplicada |
@@ -155,7 +179,7 @@ Resumen; el detalle paso a paso está en [`vps.md`](./vps.md).
 - **`POSTGRES_PASSWORD` debe ser alfanumérica**: se interpola dentro de
   `DATABASE_URL` y caracteres como `@`, `:`, `/` o `#` rompen la URI.
 - **`DATABASE_URL` y `S3_ENDPOINT` usan nombres de servicio** (`postgres`,
-  `minio`), no `localhost`.
+  `storage`), no `localhost`.
 - **`ADMIN_PASSCODE` vacío** en producción salvo acceso de emergencia deseado:
   definirlo bloquea la creación del admin inicial desde la UI.
 
@@ -210,7 +234,7 @@ Honestidad sobre lo que el sistema **no** hace hoy:
 | Backup no probado | Alta | Restauración de prueba mensual documentada |
 | Caída del único VPS | Media | Backups fuera del servidor + runbook de recuperación |
 | Fuga de `.env` | Media | `chmod 600`, fuera de git, rotación documentada |
-| Disco lleno por imágenes | Baja | Alerta al 80 %, monitoreo de MinIO |
+| Disco lleno por imágenes | Baja | Alerta al 80 %, monitoreo del volumen storage |
 | Migración fallida en despliegue | Baja | Falla rápido y no arranca; logs claros; checksum impide editar |
 
 ---
@@ -232,7 +256,7 @@ sea más potente: el riesgo aquí es operativo, no técnico.
 ## 10. Verificación de un despliegue correcto
 
 **Infraestructura**
-1. `docker compose ps`: postgres y minio en `healthy`.
+1. `docker compose ps`: postgres y storage en `healthy`.
 2. `https://dominio` con candado válido.
 3. Logs con `[mode] datos: PostgreSQL · archivos: s3`.
 
@@ -244,7 +268,7 @@ sea más potente: el riesgo aquí es operativo, no técnico.
 5. `Configuración → Auditoría` muestra quién hizo cada cambio.
 
 **Datos**
-1. Subir una imagen clínica, recargar y seguir viéndola (prueba MinIO).
+1. Subir una imagen clínica, recargar y seguir viéndola (prueba el storage).
 2. El saldo de un paciente coincide con `Σ cargos − Σ pagos`.
 3. Borrar un pago: el siguiente folio no se repite.
 

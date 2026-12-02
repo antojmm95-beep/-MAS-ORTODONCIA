@@ -1,8 +1,8 @@
 # Runbook — `+ Ortodoncia` en producción
 
-Operación del despliegue **PostgreSQL centralizado + MinIO (S3)**. La app es un
+Operación del despliegue **PostgreSQL centralizado + RustFS (S3 compatible)**. La app es un
 contenedor Node que sirve el SPA y la API; los datos clínicos y financieros
-viven en PostgreSQL y los binarios (radiografías, firmas, audios, STL) en MinIO.
+viven en PostgreSQL y los binarios (radiografías, firmas, audios, STL) en RustFS.
 
 ---
 
@@ -11,12 +11,12 @@ viven en PostgreSQL y los binarios (radiografías, firmas, audios, STL) en MinIO
 ```
 Navegador ──HTTPS──> Caddy ──> app (Node 22) ──> postgres:16
                                      │
-                                     └──────────> minio (S3)
+                                     └──────────> storage (RustFS, S3)
 ```
 
 - **Fuente única de verdad:** PostgreSQL. El navegador solo guarda preferencias
   de interfaz (tema, modo oscuro).
-- **Binarios:** bucket **privado** de MinIO; el navegador recibe URLs firmadas de
+- **Binarios:** bucket **privado** de RustFS; el navegador recibe URLs firmadas de
   corta duración y el servidor las re-firma en cada carga.
 - **Fichero QR (kiosco):** endpoint público con token; **solo inserta**, nunca lee.
 
@@ -39,7 +39,7 @@ docker compose logs -f app      # verifique "[migrate] ..." y "[storage] conecta
 En el primer arranque:
 
 1. Se aplican las migraciones de `migrations/` (tabla `schema_migrations`).
-2. Se crea el bucket privado de MinIO (`minio-init`).
+2. La propia app crea el bucket privado en RustFS al arrancar.
 3. Si existe `.data/users.json`, se importa a la tabla `users` **conservando los
    hashes scrypt**: las claves actuales siguen funcionando.
 4. Sembrar catálogos base (una sola vez):
@@ -105,7 +105,7 @@ visible y el saldo coincidiendo con el ledger.
 
 ```bash
 curl -s localhost:3000/api/health    # {"ok":true,"storage":"s3","database":{"ok":true}}
-docker compose ps                    # postgres/minio/app en "running (healthy)"
+docker compose ps                    # postgres/storage/app en "running (healthy)"
 ```
 
 - **Disco:** alerte al 80 %. El consumo principal son las imágenes de MinIO.

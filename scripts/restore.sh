@@ -38,16 +38,13 @@ docker compose exec -T postgres \
   pg_restore -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" --clean --if-exists --no-owner \
   < "${DUMP_FILE}"
 
-if [[ -d "${CONTENT_DIR}/minio" ]]; then
-  echo "[restore] Restaurando objetos de MinIO (${S3_BUCKET})..."
-  SNAPSHOT_DIR="$(find "${CONTENT_DIR}/minio" -mindepth 1 -maxdepth 1 -type d | head -n1)"
-  if [[ -n "${SNAPSHOT_DIR}" ]]; then
-    docker compose cp "${SNAPSHOT_DIR}" "minio:/data/restore-tmp"
-    docker compose exec -T minio \
-      sh -c "mc alias set local http://127.0.0.1:9000 \"\$MINIO_ROOT_USER\" \"\$MINIO_ROOT_PASSWORD\" >/dev/null && \
-             mc mirror --overwrite /data/restore-tmp local/${S3_BUCKET} && \
-             rm -rf /data/restore-tmp"
-  fi
+OBJECTS_TAR="${CONTENT_DIR}/storage-objects.tar.gz"
+if [[ -f "${OBJECTS_TAR}" ]]; then
+  echo "[restore] Restaurando objetos S3 en el volumen storage_data..."
+  docker run --rm \
+    -v "mas-ortodoncia_storage_data:/dst" \
+    -v "$(cd "${CONTENT_DIR}" && pwd):/in:ro" \
+    alpine:3 sh -c 'rm -rf /dst/* /dst/.[!.]* 2>/dev/null; tar -xzf /in/storage-objects.tar.gz -C /dst'
 fi
 
 echo "[restore] Restauración completa. Arranque la app: docker compose up -d app"

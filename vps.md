@@ -1,36 +1,53 @@
 # Despliegue en VPS — paso a paso
 
-Guía para dejar **+ Ortodoncia** funcionando en un VPS con HTTPS, PostgreSQL y
-MinIO en contenedores. Todo verificado contra el código real del repositorio.
+Guía para dejar **+ Ortodoncia** funcionando en un VPS, con PostgreSQL y
+almacenamiento S3 compatible (RustFS) en contenedores. Cubre **dos escenarios**:
+pruebas sin dominio (HTTP) y producción con dominio (HTTPS). Todo verificado
+contra el código real del repositorio.
 
-Arquitectura final:
+Arquitectura con dominio:
 
 ```
 Internet ──HTTPS(443)──> Caddy ──> app (Node 22) ──> postgres:16
                                        │
-                                       └──────────> minio (S3)
+                                       └──────────> storage (RustFS, S3)
 ```
+
+Sin dominio se omite Caddy y se entra directo a `app` por HTTP.
 
 **PostgreSQL es la única fuente de verdad.** El navegador solo guarda el tema
 oscuro. Los binarios (radiografías, firmas, STL) viven en el bucket privado de
-MinIO.
+RustFS, en el volumen `storage_data`.
 
 ---
 
 ## 0. Antes de empezar: qué necesitas
 
+**Dos escenarios válidos.** Elige el tuyo antes de seguir.
+
+| | Sin dominio (pruebas) | Con dominio (producción) |
+|---|---|---|
+| Acceso | `http://IP_DEL_VPS:3000` | `https://clinica.tudominio.com` |
+| HTTPS | ❌ No (HTTP plano) | ✅ Caddy + Let's Encrypt |
+| Servicios | `postgres`, `storage`, `app` | + `caddy` (perfil `tls`) |
+| Válido para | probar, uso interno con red confiable | uso real con datos de pacientes |
+
+> **Advertencia importante.** Sin HTTPS, la clave viaja **en claro** por la red.
+> Cualquiera entre el navegador y el servidor puede leerla. Es aceptable para
+> pruebas; **no** para datos clínicos reales. Si vas a usarlo con pacientes,
+> consigue un dominio (cuesta ~$12/año) — cuesta menos que un incidente.
+
 | Cosa | Detalle |
 |---|---|
 | VPS | 2 vCPU / 4 GB RAM / 80 GB SSD, Ubuntu 24.04 LTS |
-| Dominio | un registro **A** apuntando a la IP del VPS |
+| Dominio | opcional en pruebas; registro **A** apuntando al VPS en producción |
 | Acceso | SSH con clave (no contraseña) |
 
 Las imágenes son lo que más disco consume; 80 GB dan para bastante, pero
 monitorízalo.
 
 > **No uses `docker-compose.dev.yml` en producción.** Publica los puertos de
-> PostgreSQL y MinIO en `127.0.0.1`; en el VPS no hace falta y añade superficie
-> de ataque.
+> PostgreSQL y del almacenamiento en `127.0.0.1`; en el VPS no hace falta.
 
 ---
 
@@ -55,21 +72,24 @@ dentro del contenedor sin acceso a red.
 ahora lo copia en ambas etapas (build y runtime). Sin esto, la siembra inicial
 fallaba con "module not found".
 
-### 1.3 Caddy está habilitado ✅
+### 1.3 Caddy está habilitado (bajo perfil `tls`) ✅
 
-El servicio `caddy` ya está descomentado en `docker-compose.yml`, con los
-volúmenes `caddy_data` / `caddy_config`. Es el **único** servicio que publica
-puertos (80/443): `app` queda en `127.0.0.1:3000` y `postgres`/`minio` no salen
-de la red interna.
+El servicio `caddy` está listo en `docker-compose.yml`, pero bajo el perfil
+`tls`, porque **Let's Encrypt no emite certificados para direcciones IP**: sin
+dominio no puede funcionar. Con dominio:
 
-> `DOMAIN` ahora es **obligatoria**: el compose usa `${DOMAIN:?…}`, así que
-> `docker compose config` falla a propósito si falta en `.env`. Es intencionado:
-> evita arrancar un proxy sin dominio.
+```bash
+docker compose --profile tls up -d
+```
+
+Sin dominio, simplemente no se levanta y la app se sirve en
+`APP_BIND_IP:APP_PORT`. Es el **único** servicio que publica puertos al
+exterior (80/443) cuando está activo.
 
 Verifica antes de subir:
 
 ```bash
-DOMAIN=tu-dominio.com docker compose config > /dev/null && echo "compose OK"
+docker compose config > /dev/null && echo "compose OK"
 ```
 
 ---
@@ -112,7 +132,7 @@ PubkeyAuthentication yes
 systemctl restart ssh
 ```
 
-### 2.3 Firewall — solo 22, 80 y 443
+### 2.3 Firewall — solo lo necesario
 
 ```bash
 apt update && apt install -y ufw fail2ban
@@ -121,11 +141,16 @@ ufw default allow outgoing
 ufw allow 22/tcp
 ufw allow 80/tcp
 ufw allow 443/tcp
+# SOLO si estás en pruebas sin dominio (HTTP directo a la app):
+ufw allow 3000/tcp
 ufw --force enable
 ufw status
 ```
 
-> **PostgreSQL (5432) y MinIO (9000/9001) no se abren nunca.** Solo son
+> **Si tienes dominio, no abras el 3000.** Con Caddy, la app escucha en
+> `127.0.0.1` y el único acceso es por 80/443 con HTTPS.
+>
+> **PostgreSQL (5432) y RustFS (9000/9001) no se abren nunca.** Solo son
 > accesibles entre contenedores de la red interna de Docker.
 
 ### 2.4 Actualizaciones automáticas de seguridad
@@ -184,10 +209,16 @@ POSTGRES_PASSWORD=<clave larga>
 DATABASE_URL=postgres://mas_app:<la_misma_clave>@postgres:5432/mas_ortodoncia
 
 S3_BUCKET=mas-ortodoncia
-S3_ACCESS_KEY_ID=<usuario minio>
-S3_SECRET_ACCESS_KEY=<clave minio>
+S3_ACCESS_KEY_ID=<clave de acceso>
+S3_SECRET_ACCESS_KEY=<clave secreta>
 
+# --- Solo escenario CON dominio ---
 DOMAIN=clinica.tudominio.com
+
+# --- Solo escenario SIN dominio (pruebas) ---
+# Descomenta estas dos y deja APP_BIND_IP comentado:
+# APP_BIND_IP=0.0.0.0
+# APP_PORT=3000
 ```
 
 Reglas prácticas:
@@ -196,23 +227,36 @@ Reglas prácticas:
   `DATABASE_URL`; caracteres como `@`, `:`, `/` o `#` rompen la URL y la app no
   conecta.
 - `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` son las credenciales del **root de
-  MinIO**. MinIO exige mínimo 8 caracteres en la clave.
+  RustFS**. Use cadenas largas y aleatorias; `openssl rand -base64 24` sirve.
 - `DATABASE_URL` y `S3_ENDPOINT` usan los **nombres de servicio** (`postgres`,
-  `minio`), no `localhost`: son contenedores distintos.
+  `storage`), no `localhost`: son contenedores distintos.
 - `ADMIN_PASSCODE` déjalo vacío salvo que quieras un acceso de emergencia con
   usuario `administradora` y esa clave. Ojo: si lo defines, **bloquea la
   creación del admin inicial** desde la pantalla de primer arranque.
+- `APP_BIND_IP` por defecto es `127.0.0.1` (solo accesible desde el servidor,
+  correcto con Caddy). Para entrar por IP sin dominio hay que ponerlo en
+  `0.0.0.0`.
 - No cambies `PORT` ni `UPLOAD_DIR`.
 
 ---
 
 ## 4. Primer arranque
 
+**Con dominio (HTTPS):**
+
+```bash
+docker compose --profile tls up -d --build
+```
+
+**Sin dominio (pruebas, HTTP):**
+
 ```bash
 docker compose up -d --build
 ```
 
-La primera vez tarda varios minutos (compila Vite e instala dependencias).
+La diferencia es el perfil: sin `--profile tls`, Caddy no arranca y la app se
+sirve directamente en `APP_BIND_IP:APP_PORT`. La primera vez tarda varios
+minutos (compila Vite e instala dependencias).
 
 Sigue los logs hasta ver el mensaje de modo:
 
@@ -226,7 +270,7 @@ Debes ver:
 [migrate] Aplicada 001_init.sql
 ...
 [db] PostgreSQL conectado y esquema verificado.
-[storage] MinIO/S3 conectado (http://minio:9000/mas-ortodoncia)
+[storage] MinIO/S3 conectado (http://storage:9000/mas-ortodoncia)
 + Ortodoncia server listening on http://0.0.0.0:3000
 [mode] datos: PostgreSQL · archivos: s3
 ```
@@ -239,7 +283,7 @@ Verifica los servicios:
 docker compose ps
 ```
 
-`postgres` y `minio` deben decir `healthy`.
+`postgres` y `storage` deben decir `healthy`.
 
 ---
 
@@ -290,21 +334,42 @@ Debe responder algo como:
 
 Y en el navegador:
 
-1. **HTTPS con candado** en el dominio.
+1. Abre `http://IP_DEL_VPS:3000` (sin dominio) o `https://tu-dominio` (con Caddy).
 2. Login con la administradora → no debe decir "Sin conexión al servidor".
 3. Crear un paciente de prueba.
-4. Subir una imagen clínica y **recargar**: debe seguir visible (prueba MinIO y
-   las URLs firmadas).
+4. Subir una imagen clínica y **recargar**: debe seguir visible (prueba el
+   almacenamiento y las URLs firmadas).
 5. `Configuración → Auditoría`: debe registrar el alta con tu usuario.
 6. Crear un usuario `doctor`, entrar con él: ve la historia pero no la caja.
 
 Si todo eso pasa, el despliegue está correcto.
 
+### Si estás en pruebas sin dominio
+
+Esto funciona, pero ten claro el perímetro:
+
+- **La clave viaja sin cifrar.** Cualquiera en la red (wifi compartida, proveedor,
+  proxy) puede leerla. No uses claves que reutilices en otro sitio.
+- **Cualquiera que conozca la IP ve la pantalla de login.** El sistema pide
+  credenciales, pero la superficie está expuesta a internet.
+- **No cargues datos de pacientes reales.** Para pruebas con datos inventados,
+  perfecto. Para uso real, consigue un dominio y levanta Caddy.
+- **Alternativa más segura sin dominio:** no abras el 3000 en el firewall y
+  entra por túnel SSH:
+
+  ```bash
+  ssh -L 3000:127.0.0.1:3000 deploy@IP_DEL_VPS
+  ```
+
+  y abre `http://localhost:3000` en tu equipo. El tráfico va cifrado por SSH y
+  el puerto queda cerrado al exterior. Es la forma recomendada de probar.
+
 ---
 
 ## 8. Respaldos automáticos
 
-El script ya existe: `pg_dump` + espejo del bucket en un `.tar.gz`.
+El script ya existe: `pg_dump` + los objetos del volumen de almacenamiento en un
+`.tar.gz`.
 
 ```bash
 chmod +x scripts/backup.sh scripts/restore.sh
@@ -436,12 +501,15 @@ docker compose --profile tools stop pgadmin
 
 | Síntoma | Causa | Solución |
 |---|---|---|
+| `pull access denied for minio/mc` | MinIO retiró sus imágenes de Docker Hub | Ya resuelto: el compose usa `rustfs/rustfs` |
 | El navegador no carga el dominio | DNS sin propagar o 443 cerrado | `dig clinica.tudominio.com`, `ufw status` |
-| Caddy no obtiene certificado | DNS mal o 80/443 bloqueados | `docker compose logs caddy` |
+| No carga por IP:3000 | `APP_BIND_IP` sigue en `127.0.0.1` | Poner `APP_BIND_IP=0.0.0.0` y `docker compose up -d app` |
+| Caddy no obtiene certificado | Sin dominio real, o 80/443 bloqueados | Sin dominio no uses Caddy; con dominio revisa DNS |
 | `SESSION_SECRET es obligatorio en producción` | Falta en `.env` | Añadirlo y `docker compose up -d app` |
 | `connect ECONNREFUSED` hacia postgres | `DATABASE_URL` con `localhost` o clave con caracteres especiales | Usar `postgres:5432` y clave alfanumérica |
 | "Sin conexión al servidor" | `app` caída o migración fallida | `docker compose ps`, `docker compose logs app` |
-| Imágenes dan 404 | Bucket vacío o nombre distinto | Revisar `S3_BUCKET`; `docker compose logs minio-init` |
+| Imágenes dan 404 | Bucket vacío o nombre distinto | Revisar `S3_BUCKET`; `docker compose logs storage` |
+| `storage` no llega a `healthy` | RustFS no arrancó | `docker compose logs storage` |
 | `npx tsx: not found` | La imagen se construyó antes de la corrección | `docker compose build app --no-cache` |
 | `Cannot find module scripts/seed.ts` | Imagen antigua sin `scripts/` | `docker compose build app --no-cache` |
 | Login responde 429 | Demasiados intentos fallidos | Esperar; el bloqueo escala 15→30→60 min |
@@ -457,14 +525,14 @@ docker compose exec postgres psql -U mas_app -d mas_ortodoncia \
 
 ## 12. Checklist final
 
-- [ ] Registro DNS A apuntando al VPS
+**Común**
+
 - [ ] SSH solo con clave, root deshabilitado
-- [ ] UFW activo con solo 22, 80, 443
+- [ ] UFW activo (22 + 80/443 con dominio, o 3000 solo en pruebas)
 - [ ] `tsx` en `dependencies` y lock regenerado (ya en el repo)
 - [ ] `scripts/` copiado en el Dockerfile (ya en el repo)
-- [ ] `caddy` habilitado en `docker-compose.yml` (ya en el repo)
 - [ ] `.env` con permisos `600`, secretos reales y clave de Postgres alfanumérica
-- [ ] `docker compose ps` muestra postgres/minio sanos
+- [ ] `docker compose ps` muestra postgres/storage sanos
 - [ ] Logs con `[mode] datos: PostgreSQL · archivos: s3`
 - [ ] `scripts/seed.ts` ejecutado
 - [ ] Administradora creada desde la pantalla inicial
@@ -473,3 +541,17 @@ docker compose exec postgres psql -U mas_app -d mas_ortodoncia \
 - [ ] Respaldo manual probado y copiado fuera del servidor
 - [ ] Cron de respaldo diario configurado
 - [ ] Restauración probada al menos una vez
+
+**Con dominio (producción)**
+
+- [ ] Registro DNS A apuntando al VPS
+- [ ] Caddy levantado con `--profile tls`
+- [ ] HTTPS con candado válido
+- [ ] Puerto 3000 **cerrado** en el firewall
+
+**Sin dominio (pruebas)**
+
+- [ ] `APP_BIND_IP=0.0.0.0` y acceso por `http://IP:3000`
+- [ ] Consciente de que la clave viaja sin cifrar
+- [ ] Sin datos de pacientes reales
+- [ ] Plan para pasar a dominio + HTTPS antes del uso real
