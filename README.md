@@ -18,3 +18,12 @@ View your app in AI Studio: https://ai.studio/apps/75f71817-05c4-4033-bd64-e08e2
 2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
 3. Run the app:
    `npm run dev`
+
+## Desarrollo en Dev Container
+
+Abra el repositorio en VS Code y seleccione **Reopen in Container**. El entorno
+inicia PostgreSQL y MinIO con `docker-compose.dev.yml`, instala las dependencias
+de Node y deja disponible la aplicación en `http://localhost:3000`.
+
+Ejecute `npm run dev` en la terminal del contenedor para iniciar la aplicación.
+Si aún no existe `.env`, el Dev Container lo crea desde `.env.example`.

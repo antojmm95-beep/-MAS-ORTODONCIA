@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Patient, 
   Appointment, 
@@ -41,37 +41,12 @@ import {
 } from '../types/dental';
 import { mapUserAccountRoleToAppRole } from '../utils/authRoles';
 import { 
-  INITIAL_PATIENTS, 
-  INITIAL_APPOINTMENTS, 
-  INITIAL_BUDGETS, 
-  INITIAL_PAYMENTS, 
-  INITIAL_EVOLUTIONS, 
-  INITIAL_PRESCRIPTIONS, 
-  INITIAL_CONSENTS, 
-  INITIAL_WA_REMINDERS, 
-  INITIAL_ODONTOGRAMS,
-  INITIAL_ODONTOGRAM_CONTROLS,
-  INITIAL_SECUENCIA_TRATAMIENTOS,
-  INITIAL_CLINICAL_IMAGES,
-  TREATMENT_CATALOG,
   DETAILED_TREATMENT_CATALOG,
   DetailedCatalogItem,
   DENTAL_VADEMECUM,
-  INITIAL_DOCTORS,
-  INITIAL_SENIAT_INVOICES,
-  INITIAL_EXPENSES,
-  INITIAL_EQUIPMENT,
-  INITIAL_DESCARTABLES,
-  DEFAULT_PROCEDURE_TEMPLATES,
-  INITIAL_INSTALLMENT_PLANS,
   INITIAL_INTAKE_TEMPLATES,
-  INITIAL_INTAKE_SUBMISSIONS,
-  INITIAL_RATE_HISTORY,
-  INITIAL_BLOCKED_SLOTS,
-  INITIAL_LIQUIDATIONS,
   DEFAULT_CLINIC_CONFIG,
-  DEFAULT_ROLE_PERMISSIONS,
-  INITIAL_CASH_CLOSINGS
+  DEFAULT_ROLE_PERMISSIONS
 } from '../data/mockData';
 import {
   parseVoiceCommand,
@@ -106,8 +81,7 @@ import {
   upsertEquipmentItem,
   removeEquipmentItem,
   upsertProcedureTemplate,
-  removeProcedureTemplate,
-  mergeSeededById
+  removeProcedureTemplate
 } from '../utils/rendimientoCalc';
 import {
   spreadsheetDateToIso,
@@ -139,11 +113,19 @@ import {
 import { applyThemeToDocument } from '../utils/themePalette';
 import { toCents, fromCents, lineTotalCents, lineAmountsCents } from '../utils/money';
 import { reserveNextFolio, FolioCounters } from '../utils/folioRegistry';
+import { derivePatientBalances } from '../utils/patientBalances';
 import {
   registerCharge,
   hasChargeForSource,
   ChargeRecord
 } from '../utils/billingLedger';
+import { fetchWorkspace, syncWorkspace as pushWorkspace, ApiError, type WorkspaceSnapshot } from '../data/api/workspace';
+import { subscribeWorkspaceEvents } from '../data/api/events';
+import { createIntakeToken } from '../data/api/intake';
+import { fetchAuditLog as fetchAuditLogEntries } from '../data/api/audit';
+import { importLegacyLocalStorage, peekLegacyLocalStorage } from '../data/localStorageImporter';
+import { hasPendingWrites, runWhenIdle } from './syncActivity';
+import { CollectionSyncItem, SingletonSyncItem } from './useWorkspaceSync';
 
 function safeStorageGet(key: string): string | null {
   try {
@@ -160,26 +142,6 @@ function safeStorageSet(key: string, value: string): void {
     }
   } catch {
     // Ignore SecurityError / QuotaExceededError in restricted QR scanner WebViews
-  }
-}
-
-function safeStorageRemove(key: string): void {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.removeItem(key);
-    }
-  } catch {
-    // Ignore in restricted contexts
-  }
-}
-
-function safeParseJson<T>(key: string, fallback: T): T {
-  const saved = safeStorageGet(key);
-  if (!saved) return fallback;
-  try {
-    return JSON.parse(saved) as T;
-  } catch {
-    return fallback;
   }
 }
 
@@ -217,6 +179,8 @@ interface DentalContextType {
   refreshAuthStatus: () => Promise<void>;
   bootstrapAdminAccount: (input: { fullName: string; username: string; password: string }) => Promise<AppUserPublic>;
   loginWithCredentials: (username: string, password: string) => Promise<AppUserPublic>;
+  /** Cambia la clave del usuario de la sesión. Renueva el token para no cortarla. */
+  changeOwnPassword: (currentPassword: string, newPassword: string) => Promise<void>;
   logoutSession: () => Promise<void>;
   fetchManagedUsers: () => Promise<AppUserPublic[]>;
   createManagedUser: (input: {
@@ -287,6 +251,13 @@ interface DentalContextType {
   reactivatePatient: (patientId: string) => void;
   clearAllPatients: () => void;
   cleanInvalidPatients: () => { removedCount: number; fixedIdsCount: number };
+  /** Conteo de datos heredados en el navegador, para el aviso previo. */
+  inspectLegacyLocalStorage: () => { collections: Array<{ collection: string; found: number }>; total: number };
+  /** Importa (o simula) el almacén heredado del navegador a PostgreSQL/MinIO. */
+  importLegacyLocalData: (options?: { dryRun?: boolean }) => Promise<import('../data/localStorageImporter').ImportReport>;
+  fetchAuditLog: (filters?: import('../data/api/audit').AuditLogFilters) => Promise<import('../data/api/audit').AuditLogResponse>;
+  serverSyncStatus: 'idle' | 'loading' | 'ready' | 'error';
+  serverSyncError: string | null;
 
   // Odontogram Actions & Control History
   odontogramControls: OdontogramControlEntry[];
@@ -438,6 +409,11 @@ interface DentalContextType {
   createIntakeTemplate: (tpl: Omit<IntakeFormTemplate, 'id'>) => IntakeFormTemplate;
   submitIntakeForm: (sub: Omit<IntakeSubmission, 'id' | 'submittedAt' | 'status'>) => IntakeSubmission;
   createPatientFromIntake: (submissionId: string) => Patient | null;
+  /** Genera un enlace público (token) para que un paciente llene su ficha sin sesión. */
+  createIntakeShareLink: (input: { templateId: string; patientId?: string }) => Promise<{
+    token: string;
+    expiresAt: string;
+  }>;
   registerPatientFromQrIntake: (
     payload: QrPatientIntakePayload & { signatureDataUrl?: string }
   ) => { patient: Patient; submission: IntakeSubmission; isExisting: boolean };
@@ -481,257 +457,119 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [currentRole, setCurrentRole] = useState<Role>('recepcion');
   const [currentTab, setCurrentTab] = useState<NavTab>('inicio');
   const [isPatientKioskLocked, setIsPatientKioskLocked] = useState<boolean>(false);
-  const [rates, setRatesState] = useState<MultiCurrencyRates>(() => {
-    const savedRate = safeStorageGet('dentalcloud_rate');
-    const savedMulti = safeStorageGet('dentalcloud_rates_multi');
-    const fallbackUsd = savedRate ? Number(savedRate) : 911.62;
-    if (savedMulti) {
-      try {
-        const parsed = JSON.parse(savedMulti) as MultiCurrencyRates;
-        return {
-          usdBcv: parsed.usdBcv > 0 ? parsed.usdBcv : fallbackUsd,
-          eurBcv: parsed.eurBcv > 0 ? parsed.eurBcv : 1009.34,
-          binanceUsdt: parsed.binanceUsdt > 0 ? parsed.binanceUsdt : 1071.22,
-          autoSyncEnabled: parsed.autoSyncEnabled !== undefined ? parsed.autoSyncEnabled : true,
-          lastUpdated: parsed.lastUpdated || new Date().toISOString().slice(0, 16).replace('T', ' '),
-          sourceLabel: parsed.sourceLabel || 'BCV Oficial + Binance P2P'
-        };
-      } catch {
-        // ignore
-      }
-    }
-    return {
-      usdBcv: Number.isFinite(fallbackUsd) && fallbackUsd > 0 ? fallbackUsd : 911.62,
-      eurBcv: 1009.34,
-      binanceUsdt: 1071.22,
-      autoSyncEnabled: true,
-      lastUpdated: new Date().toISOString().slice(0, 16).replace('T', ' '),
-      sourceLabel: 'BCV Oficial + Binance P2P'
-    };
-  });
+  // Las tasas son un singleton del servidor (`singletons.rates`); este valor solo
+  // evita un parpadeo mientras llega la carga inicial.
+  const [rates, setRatesState] = useState<MultiCurrencyRates>(() => ({
+    usdBcv: 911.62,
+    eurBcv: 1009.34,
+    binanceUsdt: 1071.22,
+    autoSyncEnabled: true,
+    lastUpdated: new Date().toISOString().slice(0, 16).replace('T', ' '),
+    sourceLabel: 'BCV Oficial + Binance P2P'
+  }));
   const [isSyncingRates, setIsSyncingRates] = useState<boolean>(false);
   const exchangeRate = rates.usdBcv;
   const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
     return safeStorageGet('dentalcloud_dark') === 'true';
   });
 
-  const [patients, setPatients] = useState<Patient[]>(() => {
-    if (
-      safeStorageGet('dentalcloud_patients_reset_v3') !== 'done' ||
-      safeStorageGet('dentalcloud_corona_pdf_seed_v5') !== 'done' ||
-      safeStorageGet('dentalcloud_patients_purge_all_v6') !== 'done'
-    ) {
-      const keysToReset = [
-        'dentalcloud_patients',
-        'dentalcloud_appointments',
-        'dentalcloud_budgets',
-        'dentalcloud_payments',
-        'dentalcloud_evolutions',
-        'dentalcloud_prescriptions',
-        'dentalcloud_consents',
-        'dentalcloud_wa_reminders',
-        'dentalcloud_odontograms',
-        'dentalcloud_odontogram_controls',
-        'dentalcloud_secuencias',
-        'dentalcloud_images',
-        'dentalcloud_seniat_invoices',
-        'dentalcloud_installment_plans',
-        'dentalcloud_intake_submissions'
-      ];
-      keysToReset.forEach(k => safeStorageRemove(k));
-      safeStorageSet('dentalcloud_patients_reset_v3', 'done');
-      safeStorageSet('dentalcloud_patients_cleanup_v4', 'done');
-      safeStorageSet('dentalcloud_corona_pdf_seed_v5', 'done');
-      safeStorageSet('dentalcloud_patients_purge_all_v6', 'done');
-      return INITIAL_PATIENTS;
-    }
-    const saved = safeStorageGet('dentalcloud_patients');
-    if (!saved) return INITIAL_PATIENTS;
-    try {
-      const parsed = JSON.parse(saved) as Patient[];
-      if (safeStorageGet('dentalcloud_patients_cleanup_v4') !== 'done') {
-        const cleaned = parsed
-          .filter(p =>
-            isValidCleanPatientRecord({
-              name: p.name || '',
-              cedula: p.cedula || '',
-              email: p.email || ''
-            })
-          )
-          .map((p, idx) => {
-            const cleanNum = sanitizePatientNumericId(p.historyNumber || p.migrationHistory, idx + 1);
-            return {
-              ...p,
-              historyNumber: cleanNum,
-              migrationHistory: cleanNum
-            };
-          });
-        safeStorageSet('dentalcloud_patients_cleanup_v4', 'done');
-        return cleaned;
-      }
-      return parsed.map((p, idx) => {
-        const cleanHist = p.historyNumber
-          ? sanitizePatientNumericId(p.historyNumber, idx + 1)
-          : String(idx + 1);
-        const cleanMigra = p.migrationHistory
-          ? sanitizePatientNumericId(p.migrationHistory, idx + 1)
-          : cleanHist;
-        return cleanHist !== p.historyNumber || cleanMigra !== p.migrationHistory
-          ? { ...p, historyNumber: cleanHist, migrationHistory: cleanMigra }
-          : p;
-      });
-    } catch {
-      return INITIAL_PATIENTS;
-    }
-  });
+  /**
+   * Los datos clínicos y financieros arrancan VACÍOS: la única fuente de verdad
+   * es PostgreSQL. Mientras `serverSyncStatus` está en `loading` la UI muestra
+   * el estado de carga; si falla, se informa sin inventar datos locales.
+   */
+  const [patientsRaw, setPatientsRaw] = useState<Patient[]>([]);
 
-  const [selectedPatientId, setSelectedPatientId] = useState<string>(() => patients[0]?.id || '');
+  const [selectedPatientId, setSelectedPatientId] = useState<string>('');
 
-  const [appointments, setAppointments] = useState<Appointment[]>(() => {
-    const parsed = safeParseJson<Array<Omit<Appointment, 'status'> & { status: string }>>(
-      'dentalcloud_appointments',
-      INITIAL_APPOINTMENTS as Array<Omit<Appointment, 'status'> & { status: string }>
-    );
-    return parsed.map((apt) => ({
-      ...apt,
-      status:
-        apt.status === 'en_sala' || apt.status === 'en_atencion'
-          ? 'confirmada'
-          : (apt.status as AppointmentStatus),
-    }));
-  });
+  const [appointments, setAppointments] = useState<Appointment[]>([]);
 
-  const [budgets, setBudgets] = useState<Budget[]>(() => safeParseJson('dentalcloud_budgets', INITIAL_BUDGETS));
+  const [budgets, setBudgets] = useState<Budget[]>([]);
 
-  const [payments, setPayments] = useState<PaymentReceipt[]>(() => safeParseJson('dentalcloud_payments', INITIAL_PAYMENTS));
+  const [payments, setPayments] = useState<PaymentReceipt[]>([]);
 
-  const [evolutions, setEvolutions] = useState<ClinicalEvolutionEntry[]>(() => safeParseJson('dentalcloud_evolutions', INITIAL_EVOLUTIONS));
+  const [evolutions, setEvolutions] = useState<ClinicalEvolutionEntry[]>([]);
 
-  const [prescriptions, setPrescriptions] = useState<MedicalPrescription[]>(() => safeParseJson('dentalcloud_prescriptions', INITIAL_PRESCRIPTIONS));
+  const [prescriptions, setPrescriptions] = useState<MedicalPrescription[]>([]);
 
-  const [consents, setConsents] = useState<InformedConsent[]>(() => safeParseJson('dentalcloud_consents', INITIAL_CONSENTS));
-  const [customConsentTemplates, setCustomConsentTemplates] = useState<CustomConsentTemplate[]>(() =>
-    safeParseJson('dentalcloud_custom_consent_templates', [])
-  );
+  const [consents, setConsents] = useState<InformedConsent[]>([]);
+  const [customConsentTemplates, setCustomConsentTemplates] = useState<CustomConsentTemplate[]>([]);
 
-  const [waReminders, setWaReminders] = useState<WhatsAppReminder[]>(() => safeParseJson('dentalcloud_wa_reminders', INITIAL_WA_REMINDERS));
+  const [waReminders, setWaReminders] = useState<WhatsAppReminder[]>([]);
 
-  const [odontograms, setOdontograms] = useState<Record<string, Record<number, ToothCondition>>>(() => safeParseJson('dentalcloud_odontograms', INITIAL_ODONTOGRAMS));
+  const [odontograms, setOdontograms] = useState<Record<string, Record<number, ToothCondition>>>({});
 
-  const [odontogramControls, setOdontogramControls] = useState<OdontogramControlEntry[]>(() => safeParseJson('dentalcloud_odontogram_controls', INITIAL_ODONTOGRAM_CONTROLS));
+  const [odontogramControls, setOdontogramControls] = useState<OdontogramControlEntry[]>([]);
 
-  const [secuenciaTratamientos, setSecuenciaTratamientos] = useState<SecuenciaTratamiento[]>(() => safeParseJson('dentalcloud_secuencias', INITIAL_SECUENCIA_TRATAMIENTOS));
+  const [secuenciaTratamientos, setSecuenciaTratamientos] = useState<SecuenciaTratamiento[]>([]);
 
-  const [clinicalImages, setClinicalImages] = useState<ClinicalImage[]>(() => safeParseJson('dentalcloud_images', INITIAL_CLINICAL_IMAGES));
+  const [clinicalImages, setClinicalImages] = useState<ClinicalImage[]>([]);
 
-  const [doctors, setDoctors] = useState<Doctor[]>(() => {
-    if (safeStorageGet('dentalcloud_doctors_purge_all_v1') !== 'done') {
-      safeStorageRemove('dentalcloud_doctors');
-      safeStorageRemove('dentalcloud_liquidations');
-      safeStorageSet('dentalcloud_doctors_purge_all_v1', 'done');
-      return INITIAL_DOCTORS;
-    }
-    const parsed = safeParseJson<Doctor[]>('dentalcloud_doctors', INITIAL_DOCTORS);
-    return Array.isArray(parsed)
-      ? parsed.map(d => ({ ...d, mpps: d.mpps || 'MPPS-Pendiente' }))
-      : [];
-  });
+  const [doctors, setDoctors] = useState<Doctor[]>([]);
 
-  const [activeDoctor, setActiveDoctor] = useState<Doctor | null>(() => doctors[0] || null);
+  const [activeDoctor, setActiveDoctor] = useState<Doctor | null>(null);
 
-  const [seniatInvoices, setSeniatInvoices] = useState<FacturaElectronicaSeniat[]>(() => safeParseJson('dentalcloud_seniat_invoices', INITIAL_SENIAT_INVOICES));
+  const [seniatInvoices, setSeniatInvoices] = useState<FacturaElectronicaSeniat[]>([]);
 
-  const [expenses, setExpenses] = useState<ClinicExpense[]>(() => safeParseJson('dentalcloud_expenses', INITIAL_EXPENSES));
+  const [expenses, setExpenses] = useState<ClinicExpense[]>([]);
 
-  const [equipment, setEquipment] = useState<EquipmentItem[]>(() => safeParseJson('dentalcloud_equipment', INITIAL_EQUIPMENT));
+  const [equipment, setEquipment] = useState<EquipmentItem[]>([]);
 
-  const [descartables, setDescartables] = useState<DescartableProduct[]>(() => {
-    const saved = safeParseJson<DescartableProduct[]>('dentalcloud_descartables', INITIAL_DESCARTABLES);
-    if (!Array.isArray(saved) || saved.length === 0) return INITIAL_DESCARTABLES;
-    if (safeStorageGet('dentalcloud_descartables_seed_v2') !== 'done') {
-      safeStorageSet('dentalcloud_descartables_seed_v2', 'done');
-      return mergeSeededById(saved, INITIAL_DESCARTABLES);
-    }
-    return saved;
-  });
+  const [descartables, setDescartables] = useState<DescartableProduct[]>([]);
 
-  const [procedureTemplates, setProcedureTemplates] = useState<ProcedureCostTemplate[]>(() => {
-    const saved = safeParseJson<ProcedureCostTemplate[]>('dentalcloud_procedure_templates', DEFAULT_PROCEDURE_TEMPLATES);
-    if (!Array.isArray(saved) || saved.length === 0) return DEFAULT_PROCEDURE_TEMPLATES;
-    if (safeStorageGet('dentalcloud_templates_seed_v2') !== 'done') {
-      safeStorageSet('dentalcloud_templates_seed_v2', 'done');
-      return mergeSeededById(saved, DEFAULT_PROCEDURE_TEMPLATES);
-    }
-    return saved;
-  });
+  const [procedureTemplates, setProcedureTemplates] = useState<ProcedureCostTemplate[]>([]);
 
   const [pendingCheckoutItems, setPendingCheckoutItems] = useState<Array<{ id: string; patientId: string; patientName: string; treatmentName: string; amountUsd: number; amountBs: number; doctorName: string; date: string }>>([]);
 
   const [autoRemindersEnabled, setAutoRemindersEnabled] = useState<boolean>(true);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  const [installmentPlans, setInstallmentPlans] = useState<InstallmentPlan[]>(() => safeParseJson('dentalcloud_installment_plans', INITIAL_INSTALLMENT_PLANS));
+  const [installmentPlans, setInstallmentPlans] = useState<InstallmentPlan[]>([]);
 
-  const [catalogItems, setCatalogItems] = useState<DetailedCatalogItem[]>(() => safeParseJson('dentalcloud_catalog_items', DETAILED_TREATMENT_CATALOG));
+  const [catalogItems, setCatalogItems] = useState<DetailedCatalogItem[]>(DETAILED_TREATMENT_CATALOG);
 
-  const [vademecumItems, setVademecumItems] = useState<VademecumMedication[]>(() => {
-    const fallback: VademecumMedication[] = DENTAL_VADEMECUM.map((item, idx) => ({
+  const [vademecumItems, setVademecumItems] = useState<VademecumMedication[]>(() =>
+    DENTAL_VADEMECUM.map((item, idx) => ({
       id: `vad-${idx + 1}`,
       ...item,
       isCustom: false
-    }));
-    const parsed = safeParseJson<VademecumMedication[]>('dentalcloud_vademecum', fallback);
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : fallback;
-  });
+    }))
+  );
 
-  const [rateHistory, setRateHistory] = useState<ExchangeRateLog[]>(() => safeParseJson('dentalcloud_rate_history', INITIAL_RATE_HISTORY));
+  const [rateHistory, setRateHistory] = useState<ExchangeRateLog[]>([]);
 
-  const [intakeTemplates, setIntakeTemplates] = useState<IntakeFormTemplate[]>(() => safeParseJson('dentalcloud_intake_templates', INITIAL_INTAKE_TEMPLATES));
+  const [intakeTemplates, setIntakeTemplates] = useState<IntakeFormTemplate[]>(INITIAL_INTAKE_TEMPLATES);
 
-  const [intakeSubmissions, setIntakeSubmissions] = useState<IntakeSubmission[]>(() => safeParseJson('dentalcloud_intake_submissions', INITIAL_INTAKE_SUBMISSIONS));
+  const [intakeSubmissions, setIntakeSubmissions] = useState<IntakeSubmission[]>([]);
 
-  const [blockedSlots, setBlockedSlots] = useState<BlockedSlot[]>(() => safeParseJson('dentalcloud_blocked_slots', INITIAL_BLOCKED_SLOTS));
+  const [blockedSlots, setBlockedSlots] = useState<BlockedSlot[]>([]);
 
-  const [liquidations, setLiquidations] = useState<DoctorLiquidation[]>(() => safeParseJson('dentalcloud_liquidations', INITIAL_LIQUIDATIONS));
+  const [liquidations, setLiquidations] = useState<DoctorLiquidation[]>([]);
 
-  const [clinicConfig, setClinicConfig] = useState<ClinicConfig>(() => {
-    const baseCfg = safeParseJson('dentalcloud_clinic_config', DEFAULT_CLINIC_CONFIG);
-    if (safeStorageGet('dentalcloud_brand_mas_ortodoncia_v1') !== 'done') {
-      const migrated: ClinicConfig = {
-        ...DEFAULT_CLINIC_CONFIG,
-        ...baseCfg,
-        clinicName:
-          !baseCfg.clinicName || /corona/i.test(baseCfg.clinicName)
-            ? CLINIC_BRAND_NAME
-            : baseCfg.clinicName,
-        email:
-          !baseCfg.email || /clinicacorona/i.test(baseCfg.email)
-            ? CLINIC_EMAIL
-            : baseCfg.email,
-        logoUrl: !baseCfg.logoUrl ? CLINIC_LOGO_PATH : baseCfg.logoUrl
-      };
-      safeStorageSet('dentalcloud_brand_mas_ortodoncia_v1', 'done');
-      safeStorageSet('dentalcloud_clinic_config', JSON.stringify(migrated));
-      return migrated;
-    }
-    return {
-      ...DEFAULT_CLINIC_CONFIG,
-      ...baseCfg,
-      logoUrl: baseCfg.logoUrl || CLINIC_LOGO_PATH
-    };
-  });
+  const [clinicConfig, setClinicConfig] = useState<ClinicConfig>(() => ({
+    ...DEFAULT_CLINIC_CONFIG,
+    logoUrl: CLINIC_LOGO_PATH
+  }));
 
-  const [rolePermissions, setRolePermissions] = useState<RolePermissionMatrix>(() => safeParseJson('dentalcloud_role_permissions', DEFAULT_ROLE_PERMISSIONS));
+  const [rolePermissions, setRolePermissions] = useState<RolePermissionMatrix>(DEFAULT_ROLE_PERMISSIONS);
 
-  const [cashClosings, setCashClosings] = useState<CashClosingRecord[]>(() => safeParseJson('dentalcloud_cash_closings', INITIAL_CASH_CLOSINGS));
+  const [cashClosings, setCashClosings] = useState<CashClosingRecord[]>([]);
 
   // Ledger de cargos idempotente: garantiza que un presupuesto/tratamiento se cobre una sola vez.
-  const [charges, setCharges] = useState<ChargeRecord[]>(() => safeParseJson('dentalcloud_charges', []));
+  const [charges, setCharges] = useState<ChargeRecord[]>([]);
 
   // Contadores de folios: solo avanzan, nunca retroceden al borrar registros.
-  const [folioCounters, setFolioCounters] = useState<FolioCounters>(() =>
-    safeParseJson('dentalcloud_folio_counters', {})
-  );
+  const [folioCounters, setFolioCounters] = useState<FolioCounters>({});
+
+  // Identificador estable de clínica: aísla los datos y deja el modelo listo
+  // para multi-sede sin cambiar la forma de los registros.
+  const clinicId = clinicConfig.clinicId || 'clinica-principal';
+
+  // Estado de sincronización con PostgreSQL/MinIO.
+  const [serverSnapshot, setServerSnapshot] = useState<WorkspaceSnapshot | null>(null);
+  const [hydrateVersion, setHydrateVersion] = useState(0);
+  const [serverSyncStatus, setServerSyncStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [serverSyncError, setServerSyncError] = useState<string | null>(null);
 
   // Refs espejo: mantienen la decisión sincronizada aun si dos acciones ocurren
   // antes del siguiente render (doble clic, reintento o dos cobros seguidos).
@@ -739,7 +577,6 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const folioCountersRef = useRef<FolioCounters>(folioCounters);
   const paymentsRef = useRef<PaymentReceipt[]>(payments);
   const seniatInvoicesRef = useRef<FacturaElectronicaSeniat[]>(seniatInvoices);
-  const patientsRef = useRef<Patient[]>(patients);
 
   useEffect(() => {
     chargesRef.current = charges;
@@ -757,88 +594,47 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     seniatInvoicesRef.current = seniatInvoices;
   }, [seniatInvoices]);
 
-  useEffect(() => {
-    patientsRef.current = patients;
-  }, [patients]);
+  /**
+   * Saldo y facturación derivados del ledger de solo-inserción.
+   *
+   * `patientsRaw` es lo que se sincroniza (sin campos calculados); `patients` es
+   * el estado que consumen las 20+ vistas. Al derivar el saldo en vez de mutarlo,
+   * dos dispositivos que cobran al mismo tiempo no pueden pisar el registro del
+   * paciente: el saldo siempre es cargos − pagos.
+   */
+  const patients = useMemo<Patient[]>(() => {
+    if (patientsRaw.length === 0) return patientsRaw;
+    const balances = derivePatientBalances(charges, payments, clinicId);
+    if (balances.size === 0) return patientsRaw;
+
+    return patientsRaw.map((patient) => {
+      const ledger = balances.get(patient.id);
+      if (!ledger) return patient;
+      const balance = Math.max(0, fromCents(ledger.balanceCents));
+      const totalBilled = Math.max(0, fromCents(ledger.billedCents));
+      if (balance === patient.balance && totalBilled === patient.totalBilled) return patient;
+      return { ...patient, balance, totalBilled };
+    });
+  }, [patientsRaw, charges, payments, clinicId]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3500);
   };
 
-  // Sync to LocalStorage safely
-  useEffect(() => {
-    safeStorageSet('dentalcloud_charges', JSON.stringify(charges));
-  }, [charges]);
+  /**
+   * Ya NO hay write-through a `localStorage`: cada colección se persiste en
+   * PostgreSQL mediante `CollectionSyncItem`/`SingletonSyncItem`. El navegador
+   * solo conserva preferencias de interfaz (tema, oscuro).
+   */
 
+  // La clínica aplica su tema sin volver a escribir datos de negocio en storage.
   useEffect(() => {
-    safeStorageSet('dentalcloud_folio_counters', JSON.stringify(folioCounters));
-  }, [folioCounters]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_installment_plans', JSON.stringify(installmentPlans));
-  }, [installmentPlans]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_catalog_items', JSON.stringify(catalogItems));
-  }, [catalogItems]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_vademecum', JSON.stringify(vademecumItems));
-  }, [vademecumItems]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_rate_history', JSON.stringify(rateHistory));
-  }, [rateHistory]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_intake_templates', JSON.stringify(intakeTemplates));
-  }, [intakeTemplates]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_intake_submissions', JSON.stringify(intakeSubmissions));
-  }, [intakeSubmissions]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_blocked_slots', JSON.stringify(blockedSlots));
-  }, [blockedSlots]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_liquidations', JSON.stringify(liquidations));
-  }, [liquidations]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_clinic_config', JSON.stringify(clinicConfig));
     preloadClinicLogoDataUrl(clinicConfig.logoUrl);
     applyThemeToDocument(clinicConfig.themePresetId, clinicConfig.customThemeColor);
   }, [clinicConfig]);
 
   useEffect(() => {
-    safeStorageSet('dentalcloud_role_permissions', JSON.stringify(rolePermissions));
-  }, [rolePermissions]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_cash_closings', JSON.stringify(cashClosings));
-  }, [cashClosings]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_expenses', JSON.stringify(expenses));
-  }, [expenses]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_equipment', JSON.stringify(equipment));
-  }, [equipment]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_descartables', JSON.stringify(descartables));
-  }, [descartables]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_procedure_templates', JSON.stringify(procedureTemplates));
-  }, [procedureTemplates]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_doctors', JSON.stringify(doctors));
     setActiveDoctor(prev => {
       const valid = ensureValidActiveDoctor(doctors, prev);
       if (valid?.id === prev?.id) return prev;
@@ -846,63 +642,7 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     });
   }, [doctors]);
 
-  useEffect(() => {
-    safeStorageSet('dentalcloud_seniat_invoices', JSON.stringify(seniatInvoices));
-  }, [seniatInvoices]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_patients', JSON.stringify(patients));
-  }, [patients]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_appointments', JSON.stringify(appointments));
-  }, [appointments]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_budgets', JSON.stringify(budgets));
-  }, [budgets]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_payments', JSON.stringify(payments));
-  }, [payments]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_evolutions', JSON.stringify(evolutions));
-  }, [evolutions]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_prescriptions', JSON.stringify(prescriptions));
-  }, [prescriptions]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_consents', JSON.stringify(consents));
-  }, [consents]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_custom_consent_templates', JSON.stringify(customConsentTemplates));
-  }, [customConsentTemplates]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_wa_reminders', JSON.stringify(waReminders));
-  }, [waReminders]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_odontograms', JSON.stringify(odontograms));
-  }, [odontograms]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_odontogram_controls', JSON.stringify(odontogramControls));
-  }, [odontogramControls]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_secuencias', JSON.stringify(secuenciaTratamientos));
-  }, [secuenciaTratamientos]);
-
-  useEffect(() => {
-    safeStorageSet('dentalcloud_images', JSON.stringify(clinicalImages));
-  }, [clinicalImages]);
-
-  // Dark mode effect
+  // Dark mode effect (preferencia de UI, no dato clínico)
   useEffect(() => {
     if (isDarkMode) {
       document.documentElement.classList.add('dark');
@@ -928,9 +668,208 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, [patients, selectedPatientId]);
 
   // Actions
-  // Identificador estable de clínica: aísla las claves del ledger y deja el modelo
-  // listo para multi-sede sin cambiar la forma de los datos.
-  const clinicId = clinicConfig.clinicId || 'clinica-principal';
+  /**
+   * Aplica un snapshot del workspace al estado React.
+   *
+   * Con `onlyCollections` presente (evento SSE) se refrescan únicamente esas
+   * colecciones; sin él se aplica todo (carga inicial de sesión).
+   */
+  const applyWorkspaceSnapshot = React.useCallback(
+    (snapshot: WorkspaceSnapshot, onlyCollections?: string[] | null) => {
+      const limit = onlyCollections ? new Set(onlyCollections) : null;
+      const collections = snapshot.collections || {};
+      const applyArray = <T,>(name: string, setter: (next: T[]) => void) => {
+        if (limit && !limit.has(name)) return;
+        const remote = collections[name];
+        if (!Array.isArray(remote)) return;
+        setter(remote as unknown as T[]);
+      };
+
+      applyArray<Patient>('patients', setPatientsRaw);
+      applyArray<Appointment>('appointments', setAppointments);
+      applyArray<Budget>('budgets', setBudgets);
+      applyArray<PaymentReceipt>('payments', setPayments);
+      applyArray<ClinicalEvolutionEntry>('evolutions', setEvolutions);
+      applyArray<MedicalPrescription>('prescriptions', setPrescriptions);
+      applyArray<InformedConsent>('consents', setConsents);
+      applyArray<CustomConsentTemplate>('customConsentTemplates', setCustomConsentTemplates);
+      applyArray<WhatsAppReminder>('waReminders', setWaReminders);
+      applyArray<OdontogramControlEntry>('odontogramControls', setOdontogramControls);
+      applyArray<SecuenciaTratamiento>('secuenciaTratamientos', setSecuenciaTratamientos);
+      applyArray<ClinicalImage>('clinicalImages', setClinicalImages);
+      applyArray<Doctor>('doctors', setDoctors);
+      applyArray<FacturaElectronicaSeniat>('seniatInvoices', setSeniatInvoices);
+      applyArray<ClinicExpense>('expenses', setExpenses);
+      applyArray<EquipmentItem>('equipment', setEquipment);
+      applyArray<DescartableProduct>('descartables', setDescartables);
+      applyArray<ProcedureCostTemplate>('procedureTemplates', setProcedureTemplates);
+      applyArray<InstallmentPlan>('installmentPlans', setInstallmentPlans);
+      applyArray<DetailedCatalogItem>('catalogItems', setCatalogItems);
+      applyArray<VademecumMedication>('vademecumItems', setVademecumItems);
+      applyArray<ExchangeRateLog>('rateHistory', setRateHistory);
+      applyArray<IntakeFormTemplate>('intakeTemplates', setIntakeTemplates);
+      applyArray<IntakeSubmission>('intakeSubmissions', setIntakeSubmissions);
+      applyArray<BlockedSlot>('blockedSlots', setBlockedSlots);
+      applyArray<DoctorLiquidation>('liquidations', setLiquidations);
+      applyArray<CashClosingRecord>('cashClosings', setCashClosings);
+      applyArray<ChargeRecord>('charges', setCharges);
+
+      const singletons = (snapshot.singletons || {}) as Record<string, unknown>;
+      const wantsSingleton = (key: string) => !limit || limit.has(key);
+      if (wantsSingleton('clinicConfig') && singletons.clinicConfig && typeof singletons.clinicConfig === 'object') {
+        setClinicConfig((prev) => ({
+          ...DEFAULT_CLINIC_CONFIG,
+          ...prev,
+          ...(singletons.clinicConfig as Partial<ClinicConfig>)
+        }));
+      }
+      if (wantsSingleton('rolePermissions') && singletons.rolePermissions && typeof singletons.rolePermissions === 'object') {
+        setRolePermissions((prev) => ({
+          ...DEFAULT_ROLE_PERMISSIONS,
+          ...(singletons.rolePermissions as RolePermissionMatrix)
+        }));
+      }
+      if (wantsSingleton('odontograms') && singletons.odontograms && typeof singletons.odontograms === 'object') {
+        setOdontograms(singletons.odontograms as Record<string, Record<number, ToothCondition>>);
+      }
+      if (wantsSingleton('rates') && singletons.rates && typeof singletons.rates === 'object') {
+        setRatesState((prev) => ({ ...prev, ...(singletons.rates as Partial<MultiCurrencyRates>) }));
+      }
+
+      const remoteCounters = snapshot.folioCounters || {};
+      if (Object.keys(remoteCounters).length > 0) {
+        const merged = { ...folioCountersRef.current } as Record<string, number>;
+        let changed = false;
+        for (const [prefix, sequence] of Object.entries(remoteCounters)) {
+          const next = Math.max(merged[prefix] || 0, Number(sequence) || 0);
+          if (next !== merged[prefix]) changed = true;
+          merged[prefix] = next;
+        }
+        if (changed) {
+          folioCountersRef.current = merged as FolioCounters;
+          setFolioCounters(merged as FolioCounters);
+        }
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!authToken) {
+      setServerSyncStatus('idle');
+      return;
+    }
+
+    let cancelled = false;
+    setServerSyncStatus('loading');
+    setServerSyncError(null);
+
+    fetchWorkspace(authToken, clinicId)
+      .then((snapshot) => {
+        if (cancelled) return;
+        applyWorkspaceSnapshot(snapshot, null);
+        setServerSnapshot(snapshot);
+        setHydrateVersion((version) => version + 1);
+        setServerSyncStatus('ready');
+        showToast(
+          snapshot.storage === 'postgres'
+            ? 'Datos sincronizados desde PostgreSQL'
+            : 'Servidor en modo local (configure PostgreSQL para producción)'
+        );
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        const message =
+          error instanceof Error ? error.message : 'No se pudo cargar el espacio de trabajo.';
+        // 401 = sesión inválida (cerrada o clave cambiada en otro dispositivo).
+        // Se vuelve al login en lugar de dejar la app en un estado sin datos.
+        if (error instanceof ApiError && error.status === 401) {
+          setAuthToken(null);
+          setCurrentUser(null);
+          setManagedUsers([]);
+          setServerSyncStatus('idle');
+          showToast(message);
+          return;
+        }
+        setServerSyncStatus('error');
+        setServerSyncError(message);
+        showToast(`Sin conexión al servidor: ${message}. No hay datos locales de respaldo.`);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+    // `showToast` es estable por render; el efecto solo debe reaccionar a la sesión.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authToken, clinicId]);
+
+  /**
+   * Actualización en vivo entre dispositivos (SSE).
+   *
+   * Cuando otro navegador guarda, el servidor avisa qué colecciones cambiaron y
+   * aquí se refrescan solo esas. Si este navegador tiene escrituras pendientes,
+   * el refresco se pospone hasta la cola local quede vacía para no pisarlas.
+   */
+  useEffect(() => {
+    if (!authToken || serverSyncStatus !== 'ready') return;
+
+    const controller = new AbortController();
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryDelay = 2000;
+    let closed = false;
+
+    const connect = async () => {
+      try {
+        await subscribeWorkspaceEvents({
+          token: authToken,
+          clinicId,
+          signal: controller.signal,
+          onEvent: (event) => {
+            const refresh = () => {
+              void fetchWorkspace(authToken, clinicId)
+                .then((snapshot) => {
+                  applyWorkspaceSnapshot(snapshot, event.collections);
+                  setServerSnapshot(snapshot);
+                })
+                .catch(() => {
+                  // Se reintenta en el siguiente evento o al reconectar.
+                });
+            };
+            if (hasPendingWrites()) runWhenIdle(refresh);
+            else refresh();
+          }
+        });
+        if (closed) return;
+        retryDelay = 2000;
+        retryTimer = setTimeout(() => void connect(), retryDelay);
+      } catch {
+        if (closed || controller.signal.aborted) return;
+        retryTimer = setTimeout(() => void connect(), retryDelay);
+        retryDelay = Math.min(retryDelay * 2, 30_000);
+      }
+    };
+
+    void connect();
+
+    return () => {
+      closed = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      controller.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authToken, clinicId, serverSyncStatus]);
+
+  // Los contadores de folios se envían al servidor para que nunca retrocedan
+  // aunque se borren documentos o se reinicie el navegador.
+  useEffect(() => {
+    if (!authToken || serverSyncStatus !== 'ready') return;
+    const timer = setTimeout(() => {
+      void pushWorkspace(authToken, clinicId, { folioCounters }).catch(() => {
+        // El siguiente cambio reintenta; no se bloquea la operación clínica.
+      });
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [folioCounters, authToken, clinicId, serverSyncStatus]);
 
   /**
    * Reserva un folio con el contador en memoria (ref), de modo que dos llamadas
@@ -966,24 +905,11 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   /**
-   * Aplica un delta contable en centavos sobre el paciente y mantiene la ref
-   * sincronizada, para que operaciones encadenadas no lean un saldo obsoleto.
+   * El saldo ya NO se muta aquí: se deriva de cargos y pagos (ver
+   * `derivePatientBalances`). Registrar un cargo o un pago basta para que todas
+   * las vistas recalculen el saldo correcto, incluso si otro dispositivo cobró
+   * al mismo tiempo.
    */
-  const applyPatientAccounting = (
-    patientId: string,
-    balanceDeltaCents: number,
-    billedDeltaCents = 0
-  ) => {
-    patientsRef.current = patientsRef.current.map(p => {
-      if (p.id !== patientId) return p;
-      return {
-        ...p,
-        balance: fromCents(Math.max(0, toCents(p.balance) + balanceDeltaCents)),
-        totalBilled: fromCents(Math.max(0, toCents(p.totalBilled) + billedDeltaCents))
-      };
-    });
-    setPatients(patientsRef.current);
-  };
 
   const updateAppointmentStatus = (id: string, status: AppointmentStatus) => {
     setAppointments(prev =>
@@ -1072,7 +998,7 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       balance: 0,
       totalBilled: 0
     };
-    setPatients(prev => [newPat, ...prev]);
+    setPatientsRaw(prev => [newPat, ...prev]);
     setSelectedPatientId(id);
     showToast(`Paciente ${newPat.name} registrado con éxito`);
     return newPat;
@@ -1090,7 +1016,7 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       historyNumber: cleanHist || cleanMigra,
       migrationHistory: cleanMigra || cleanHist
     };
-    setPatients(prev => prev.map(p => p.id === normalized.id ? normalized : p));
+    setPatientsRaw(prev => prev.map(p => p.id === normalized.id ? normalized : p));
     showToast(`Ficha de ${normalized.name} actualizada`);
   };
 
@@ -1100,7 +1026,7 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     date?: string
   ) => {
     const today = new Date().toISOString().split('T')[0];
-    setPatients(prev =>
+    setPatientsRaw(prev =>
       prev.map(p =>
         p.id === patientId
           ? {
@@ -1124,7 +1050,7 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const reactivatePatient = (patientId: string) => {
-    setPatients(prev =>
+    setPatientsRaw(prev =>
       prev.map(p =>
         p.id === patientId
           ? {
@@ -1142,7 +1068,7 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   };
 
   const clearAllPatients = () => {
-    setPatients([]);
+    setPatientsRaw([]);
     setSelectedPatientId('');
     setAppointments([]);
     setBudgets([]);
@@ -1191,7 +1117,7 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         };
       });
 
-    setPatients(cleanedList);
+    setPatientsRaw(cleanedList);
     if (!cleanedList.some(p => p.id === selectedPatientId)) {
       setSelectedPatientId(cleanedList[0]?.id || '');
     }
@@ -1200,6 +1126,40 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       `Depuración lista: ${removedCount} registro(s) con "X" o datos incompletos eliminados · ${fixedIdsCount} ID(s) corregidos`
     );
     return { removedCount, fixedIdsCount };
+  };
+
+  /**
+   * Historial de cambios (quién creó, editó o cobró cada registro).
+   * El token no sale del contexto: la vista pide los datos por esta función.
+   */
+  const fetchAuditLogFromServer = async (
+    filters?: import('../data/api/audit').AuditLogFilters
+  ) => {
+    if (!authToken) throw new Error('Sesión expirada. Inicie sesión nuevamente.');
+    return fetchAuditLogEntries(authToken, clinicId, filters);
+  };
+
+  const inspectLegacyLocalStorage = () => peekLegacyLocalStorage();
+
+  /**
+   * Rescata los datos que vivían en `localStorage` antes de centralizar.
+   * Solo la administradora la invoca; con `dryRun` únicamente cuenta.
+   */
+  const importLegacyLocalData = async (options?: { dryRun?: boolean }) => {
+    if (!authToken) throw new Error('Sesión expirada. Inicie sesión nuevamente.');
+    const report = await importLegacyLocalStorage({
+      token: authToken,
+      clinicId,
+      dryRun: options?.dryRun
+    });
+    if (!report.dryRun) {
+      // La base central ya tiene los datos: se recargan para reflejarlos.
+      const snapshot = await fetchWorkspace(authToken, clinicId);
+      setServerSnapshot(snapshot);
+      setHydrateVersion((version) => version + 1);
+      showToast(`Importación completa: ${report.totalImported} registros enviados a PostgreSQL`);
+    }
+    return report;
   };
 
   // Odontogram Actions
@@ -1275,11 +1235,6 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     if (!ledger.isNew) return false;
 
-    applyPatientAccounting(
-      patientId,
-      ledger.charge.amountCents,
-      ledger.charge.amountCents
-    );
     return true;
   };
 
@@ -1350,7 +1305,7 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setOdontogramControls(prev => sortOdontogramControlsDesc([newEntry, ...prev]));
     const dateParts = (entry.date || '').split('-');
     const formatted = dateParts.length === 3 ? `${dateParts[2]}/${dateParts[1]}/${dateParts[0]}` : entry.date;
-    setPatients(prev =>
+    setPatientsRaw(prev =>
       prev.map(p => (p.id === entry.patientId ? { ...p, lastControlDate: formatted } : p))
     );
     showToast(`Control odontológico registrado (${formatted})`);
@@ -1435,8 +1390,6 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       sourceLabel: source
     };
     setRatesState(updated);
-    safeStorageSet('dentalcloud_rate', String(updated.usdBcv));
-    safeStorageSet('dentalcloud_rates_multi', JSON.stringify(updated));
 
     if (
       next.usdBcv !== undefined ||
@@ -1485,8 +1438,6 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         sourceLabel: 'Auto-Sync BCV & Binance'
       };
       setRatesState(updated);
-      safeStorageSet('dentalcloud_rate', String(updated.usdBcv));
-      safeStorageSet('dentalcloud_rates_multi', JSON.stringify(updated));
       if (!silent) {
         const logEntry: ExchangeRateLog = {
           id: `rate-${Date.now()}`,
@@ -1650,12 +1601,6 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         doctorName: doctorFinal
       });
 
-      applyPatientAccounting(
-        targetBudget.patientId,
-        computedTotalCents,
-        computedTotalCents
-      );
-
       showToast(`"${procedureFull}" finalizado: agregado automáticamente a Secuencia de Ttos (editable) y Cuentas por Cobrar`);
     } else {
       showToast('Detalle de tratamiento actualizado');
@@ -1733,14 +1678,6 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           doctorName: docName
         });
       }
-      if (newCharges.length > 0) {
-        const addedBalanceCents = newCharges.reduce((acc, c) => acc + c.amountCents, 0);
-        applyPatientAccounting(
-          targetBudget.patientId,
-          addedBalanceCents,
-          addedBalanceCents
-        );
-      }
     } else if (targetBudget && (status === 'aprobado' || status === 'tratamiento') && targetBudget.status !== 'aprobado' && targetBudget.status !== 'tratamiento') {
       // La aprobación NO carga saldo: el cargo nace cuando el tratamiento se finaliza.
       // Así "Aceptar y Facturar" + finalizar ítem no suma dos veces la misma deuda.
@@ -1783,9 +1720,6 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
     paymentsRef.current = [newReceipt, ...paymentsRef.current];
     setPayments(paymentsRef.current);
-
-    // El saldo se reduce en centavos y nunca queda negativo.
-    applyPatientAccounting(paymentData.patientId, -toCents(paymentData.amount));
 
     showToast(`Pago de $${paymentData.amount} registrado (${receiptNumber})`);
     return newReceipt;
@@ -2174,12 +2108,17 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     // concepto ya no vuelve a descontar (ver recordPayment con idempotencia por referencia).
     const appliedCents = Math.min(
       toCents(invoiceData.subtotalUsd),
-      toCents(patientsRef.current.find(p => p.id === invoiceData.patientId)?.balance ?? 0)
+      Math.max(
+        0,
+        (derivePatientBalances(
+          chargesRef.current,
+          paymentsRef.current,
+          clinicId
+        ).get(invoiceData.patientId)?.balanceCents ?? 0)
+      )
     );
 
     if (appliedCents > 0) {
-      applyPatientAccounting(invoiceData.patientId, -appliedCents);
-
       // Recibo con folio consecutivo propio y clave idempotente ligada a la factura.
       const receiptReservation = reserveFolio(
         'REC',
@@ -2368,7 +2307,7 @@ export const DentalProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return 0;
     }
 
-    setPatients(prev => [...newPatients, ...prev]);
+    setPatientsRaw(prev => [...newPatients, ...prev]);
     if (!selectedPatientId) {
       setSelectedPatientId(newPatients[0].id);
     }
@@ -2436,7 +2375,7 @@ _${brandDisplay.toUpperCase()} · Salud y Estética Dental Integral_
   };
 
   const applySaldoAFavor = (patientId: string, amount: number) => {
-    setPatients(prev => prev.map(p => {
+    setPatientsRaw(prev => prev.map(p => {
       if (p.id === patientId) {
         return {
           ...p,
@@ -2587,6 +2526,12 @@ _${brandDisplay.toUpperCase()} · Salud y Estética Dental Integral_
     return created;
   };
 
+  const createIntakeShareLink = async (input: { templateId: string; patientId?: string }) => {
+    if (!authToken) throw new Error('Sesión expirada. Inicie sesión nuevamente.');
+    const created = await createIntakeToken(authToken, clinicId, input);
+    return { token: created.token, expiresAt: created.expiresAt };
+  };
+
   const createPatientFromIntake = (submissionId: string): Patient | null => {
     const sub = intakeSubmissions.find(s => s.id === submissionId);
     if (!sub) return null;
@@ -2686,7 +2631,7 @@ _${brandDisplay.toUpperCase()} · Salud y Estética Dental Integral_
             : existing.emergencyContact,
         lastVisit: todayIso
       };
-      setPatients(prev => prev.map(p => (p.id === existing.id ? savedPatient : p)));
+      setPatientsRaw(prev => prev.map(p => (p.id === existing.id ? savedPatient : p)));
       setSelectedPatientId(savedPatient.id);
     } else {
       const cleanCedula = normalizedCedula.replace(/\./g, '').trim();
@@ -2727,7 +2672,7 @@ _${brandDisplay.toUpperCase()} · Salud y Estética Dental Integral_
         }
       };
 
-      setPatients(prev => [savedPatient, ...prev]);
+      setPatientsRaw(prev => [savedPatient, ...prev]);
       setSelectedPatientId(savedPatient.id);
     }
 
@@ -2926,6 +2871,29 @@ _${brandDisplay.toUpperCase()} · Salud y Estética Dental Integral_
     return data.user;
   };
 
+  /**
+   * Cambio de clave del propio usuario.
+   *
+   * El servidor devuelve un token nuevo porque el anterior queda invalidado por
+   * el cambio; se aplica para que la sesión actual no se cierre.
+   */
+  const changeOwnPassword = async (currentPassword: string, newPassword: string): Promise<void> => {
+    if (!authToken) throw new Error('Sesión expirada. Inicie sesión nuevamente.');
+    const res = await fetch('/api/auth/password', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`
+      },
+      body: JSON.stringify({ currentPassword, newPassword })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'No se pudo cambiar la clave.');
+    }
+    applyAuthenticatedSession(data.token, data.user);
+  };
+
   const logoutSession = async () => {
     const tokenToRevoke = authToken;
     setAuthToken(null);
@@ -3018,6 +2986,74 @@ _${brandDisplay.toUpperCase()} · Salud y Estética Dental Integral_
     showToast('Usuario eliminado del sistema');
   };
 
+  const syncEnabled = serverSyncStatus === 'ready';
+  const remoteCollections = serverSnapshot?.collections || {};
+  const remoteSingletons = (serverSnapshot?.singletons || {}) as Record<string, unknown>;
+
+  type CollectionBinding = {
+    collection: string;
+    value: unknown[];
+    setValue: (next: any[]) => void;
+  };
+
+  const collectionBindings: CollectionBinding[] = [
+    { collection: 'patients', value: patientsRaw, setValue: setPatientsRaw },
+    { collection: 'appointments', value: appointments, setValue: setAppointments },
+    { collection: 'budgets', value: budgets, setValue: setBudgets },
+    { collection: 'payments', value: payments, setValue: setPayments },
+    { collection: 'evolutions', value: evolutions, setValue: setEvolutions },
+    { collection: 'prescriptions', value: prescriptions, setValue: setPrescriptions },
+    { collection: 'consents', value: consents, setValue: setConsents },
+    { collection: 'customConsentTemplates', value: customConsentTemplates, setValue: setCustomConsentTemplates },
+    { collection: 'waReminders', value: waReminders, setValue: setWaReminders },
+    { collection: 'odontogramControls', value: odontogramControls, setValue: setOdontogramControls },
+    { collection: 'secuenciaTratamientos', value: secuenciaTratamientos, setValue: setSecuenciaTratamientos },
+    { collection: 'clinicalImages', value: clinicalImages, setValue: setClinicalImages },
+    { collection: 'doctors', value: doctors, setValue: setDoctors },
+    { collection: 'seniatInvoices', value: seniatInvoices, setValue: setSeniatInvoices },
+    { collection: 'expenses', value: expenses, setValue: setExpenses },
+    { collection: 'equipment', value: equipment, setValue: setEquipment },
+    { collection: 'descartables', value: descartables, setValue: setDescartables },
+    { collection: 'procedureTemplates', value: procedureTemplates, setValue: setProcedureTemplates },
+    { collection: 'installmentPlans', value: installmentPlans, setValue: setInstallmentPlans },
+    { collection: 'catalogItems', value: catalogItems, setValue: setCatalogItems },
+    { collection: 'vademecumItems', value: vademecumItems, setValue: setVademecumItems },
+    { collection: 'rateHistory', value: rateHistory, setValue: setRateHistory },
+    { collection: 'intakeTemplates', value: intakeTemplates, setValue: setIntakeTemplates },
+    { collection: 'intakeSubmissions', value: intakeSubmissions, setValue: setIntakeSubmissions },
+    { collection: 'blockedSlots', value: blockedSlots, setValue: setBlockedSlots },
+    { collection: 'liquidations', value: liquidations, setValue: setLiquidations },
+    { collection: 'cashClosings', value: cashClosings, setValue: setCashClosings },
+    { collection: 'charges', value: charges, setValue: setCharges }
+  ];
+
+  const singletonBindings: Array<{
+    key: string;
+    value: unknown;
+    setValue: (next: unknown) => void;
+  }> = [
+    {
+      key: 'clinicConfig',
+      value: clinicConfig,
+      setValue: (next) => setClinicConfig({ ...DEFAULT_CLINIC_CONFIG, ...(next as ClinicConfig) })
+    },
+    {
+      key: 'rolePermissions',
+      value: rolePermissions,
+      setValue: (next) => setRolePermissions(next as RolePermissionMatrix)
+    },
+    {
+      key: 'odontograms',
+      value: odontograms,
+      setValue: (next) => setOdontograms(next as Record<string, Record<number, ToothCondition>>)
+    },
+    {
+      key: 'rates',
+      value: rates,
+      setValue: (next) => setRatesState(next as MultiCurrencyRates)
+    }
+  ];
+
   return (
     <DentalContext.Provider value={{
       currentUser,
@@ -3026,6 +3062,7 @@ _${brandDisplay.toUpperCase()} · Salud y Estética Dental Integral_
       refreshAuthStatus,
       bootstrapAdminAccount,
       loginWithCredentials,
+      changeOwnPassword,
       logoutSession,
       fetchManagedUsers,
       createManagedUser,
@@ -3071,6 +3108,11 @@ _${brandDisplay.toUpperCase()} · Salud y Estética Dental Integral_
       reactivatePatient,
       clearAllPatients,
       cleanInvalidPatients,
+      inspectLegacyLocalStorage,
+      importLegacyLocalData,
+      fetchAuditLog: fetchAuditLogFromServer,
+      serverSyncStatus,
+      serverSyncError,
       setToothSurface,
       setToothWholeStatus,
       setMultipleTeethWholeStatus,
@@ -3152,6 +3194,7 @@ _${brandDisplay.toUpperCase()} · Salud y Estética Dental Integral_
       intakeSubmissions,
       createIntakeTemplate,
       submitIntakeForm,
+      createIntakeShareLink,
       createPatientFromIntake,
       registerPatientFromQrIntake,
       blockedSlots,
@@ -3164,6 +3207,37 @@ _${brandDisplay.toUpperCase()} · Salud y Estética Dental Integral_
       rolePermissions,
       updateRolePermission
     }}>
+      {authToken && syncEnabled &&
+        collectionBindings.map((binding) => (
+          <CollectionSyncItem
+            key={binding.collection}
+            collection={binding.collection}
+            value={binding.value as Record<string, unknown>[]}
+            setValue={binding.setValue as (next: Record<string, unknown>[]) => void}
+            remote={remoteCollections[binding.collection] as Record<string, unknown>[] | undefined}
+            token={authToken}
+            clinicId={clinicId}
+            enabled={syncEnabled}
+            hydrateVersion={hydrateVersion}
+            onError={showToast}
+            onStatus={() => undefined}
+          />
+        ))}
+      {authToken && syncEnabled &&
+        singletonBindings.map((binding) => (
+          <SingletonSyncItem
+            key={binding.key}
+            keyName={binding.key}
+            value={binding.value}
+            setValue={binding.setValue}
+            remote={remoteSingletons[binding.key]}
+            token={authToken}
+            clinicId={clinicId}
+            enabled={syncEnabled}
+            hydrateVersion={hydrateVersion}
+            onError={showToast}
+          />
+        ))}
       {children}
     </DentalContext.Provider>
   );

@@ -29,7 +29,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Palette,
-  RotateCcw
+  RotateCcw,
+  History,
+  Search
 } from 'lucide-react';
 import {
   PROGRAM_COLOR_PRESETS,
@@ -37,6 +39,7 @@ import {
   ensureAccessibleAccentHex,
   getContrastRatio
 } from '../utils/themePalette';
+import type { AuditLogEntry } from '../data/api/audit';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -74,10 +77,14 @@ export const ConfiguracionView: React.FC = () => {
     importPatientsFromSoftware,
     clearAllPatients,
     cleanInvalidPatients,
+    inspectLegacyLocalStorage,
+    importLegacyLocalData,
+    fetchAuditLog,
+    serverSyncStatus,
     showToast
   } = useDental();
 
-  const [activeConfigTab, setActiveConfigTab] = useState<'clinica' | 'roles' | 'importar' | 'respaldos'>('clinica');
+  const [activeConfigTab, setActiveConfigTab] = useState<'clinica' | 'roles' | 'importar' | 'respaldos' | 'auditoria'>('clinica');
   const [importPage, setImportPage] = useState<number>(1);
   const [formCfg, setFormCfg] = useState(clinicConfig);
   const [customHexInput, setCustomHexInput] = useState<string>(
@@ -89,6 +96,55 @@ export const ConfiguracionView: React.FC = () => {
   const [importedFileName, setImportedFileName] = useState<string>('');
   const [isParsingFile, setIsParsingFile] = useState<boolean>(false);
   const [confirmClearPatients, setConfirmClearPatients] = useState<boolean>(false);
+  const [legacyPeek, setLegacyPeek] = useState<{ total: number; collections: Array<{ collection: string; found: number }> } | null>(null);
+  const [legacyBusy, setLegacyBusy] = useState<boolean>(false);
+  const [legacyReport, setLegacyReport] = useState<string | null>(null);
+
+  const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
+  const [auditTotal, setAuditTotal] = useState<number>(0);
+  const [auditLoading, setAuditLoading] = useState<boolean>(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditPage, setAuditPage] = useState<number>(0);
+  const [auditFilters, setAuditFilters] = useState<{ from: string; to: string; entity: string; action: string }>({
+    from: '',
+    to: '',
+    entity: '',
+    action: ''
+  });
+  const AUDIT_PAGE_SIZE = 50;
+
+  const loadAudit = React.useCallback(
+    async (page: number, filters: { from: string; to: string; entity: string; action: string }) => {
+      setAuditLoading(true);
+      setAuditError(null);
+      try {
+        const result = await fetchAuditLog({
+          from: filters.from ? new Date(`${filters.from}T00:00:00`).toISOString() : undefined,
+          to: filters.to ? new Date(`${filters.to}T23:59:59`).toISOString() : undefined,
+          entity: filters.entity || undefined,
+          action: filters.action || undefined,
+          limit: AUDIT_PAGE_SIZE,
+          offset: page * AUDIT_PAGE_SIZE
+        });
+        setAuditEntries(result.entries);
+        setAuditTotal(result.total);
+      } catch (error) {
+        setAuditError(error instanceof Error ? error.message : 'No se pudo cargar el historial.');
+        setAuditEntries([]);
+        setAuditTotal(0);
+      } finally {
+        setAuditLoading(false);
+      }
+    },
+    [fetchAuditLog]
+  );
+
+  useEffect(() => {
+    if (activeConfigTab !== 'auditoria') return;
+    void loadAudit(auditPage, auditFilters);
+    // Se recarga al entrar en la pestaña o al cambiar de página/filtros.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeConfigTab, auditPage, auditFilters, loadAudit]);
 
   useEffect(() => {
     setFormCfg(clinicConfig);
@@ -98,7 +154,7 @@ export const ConfiguracionView: React.FC = () => {
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent).detail;
-      if (detail === 'clinica' || detail === 'roles' || detail === 'importar' || detail === 'respaldos') {
+      if (detail === 'clinica' || detail === 'roles' || detail === 'importar' || detail === 'respaldos' || detail === 'auditoria') {
         setActiveConfigTab(detail);
       }
     };
@@ -183,6 +239,50 @@ export const ConfiguracionView: React.FC = () => {
     a.click();
     URL.revokeObjectURL(url);
     showToast('Respaldo completo JSON descargado');
+  };
+
+  const handleLegacyPeek = () => {
+    const peek = inspectLegacyLocalStorage();
+    setLegacyPeek(peek);
+    setLegacyReport(null);
+    showToast(
+      peek.total > 0
+        ? `Se encontraron ${peek.total} registros heredados en este navegador`
+        : 'No hay datos heredados en este navegador'
+    );
+  };
+
+  const handleLegacyImport = async (dryRun: boolean) => {
+    if (legacyBusy) return;
+    setLegacyBusy(true);
+    setLegacyReport(null);
+    try {
+      const report = await importLegacyLocalData({ dryRun });
+      if (dryRun) {
+        const summary = report.collections
+          .filter((entry) => entry.found > 0)
+          .map((entry) => `${entry.collection}: ${entry.found}`)
+          .join(' · ');
+        setLegacyReport(
+          `Simulación: ${report.totalImported === 0 ? 'nada se envió aún. ' : ''}${
+            summary || 'No hay registros heredados para importar.'
+          }`
+        );
+        showToast('Simulación completada: revisa el detalle antes de importar');
+      } else {
+        setLegacyReport(
+          `Importados ${report.totalImported} registros en ${report.collections.filter((entry) => entry.imported > 0).length} colecciones. El navegador quedó limpio.`
+        );
+        setLegacyPeek(null);
+        showToast(`Importación a PostgreSQL completada (${report.totalImported} registros)`);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'No se pudo completar la importación.';
+      setLegacyReport(`Error: ${message}`);
+      showToast(`Error de importación: ${message}`);
+    } finally {
+      setLegacyBusy(false);
+    }
   };
 
   const downloadPatientsCsv = () => {
@@ -334,6 +434,7 @@ export const ConfiguracionView: React.FC = () => {
             [
               { id: 'clinica', label: 'Clínica & WhatsApp', icon: Settings },
               { id: 'roles', label: 'Roles y Permisos', icon: ShieldCheck },
+              { id: 'auditoria', label: 'Auditoría', icon: History },
               { id: 'importar', label: 'Importar Pacientes (Excel / PDF)', icon: Users },
               { id: 'respaldos', label: `Depuración & Respaldos (${patients.length})`, icon: Database }
             ] as const
@@ -906,6 +1007,270 @@ export const ConfiguracionView: React.FC = () => {
                 className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold"
               >
                 <Download className="w-3.5 h-3.5" /> Respaldo JSON Completo
+              </button>
+            </div>
+          </div>
+
+          <div className="md:col-span-2 bg-white dark:bg-slate-900 p-5 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
+            <div className="flex items-center gap-2">
+              <Database className="w-4 h-4 text-emerald-600" />
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Migrar datos heredados del navegador a PostgreSQL
+              </h3>
+            </div>
+            <p className="text-xs text-slate-500">
+              La base central (PostgreSQL + MinIO) es ahora la única fuente de verdad. Si este navegador
+              aún conserva datos del almacenamiento local anterior, usa esta herramienta para enviarlos
+              al servidor. Es idempotente: repetirla no duplica registros, y al terminar el navegador deja
+              de guardar datos clínicos.
+            </p>
+            {serverSyncStatus !== 'ready' && (
+              <p className="text-xs font-semibold text-amber-700 dark:text-amber-400">
+                El servidor no está conectado ({serverSyncStatus}). La importación requiere conexión a PostgreSQL.
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleLegacyPeek}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-sky-50 dark:hover:bg-slate-800"
+              >
+                <Filter className="w-3.5 h-3.5 text-sky-600" /> Detectar datos heredados
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLegacyImport(true)}
+                disabled={legacyBusy || serverSyncStatus !== 'ready'}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 text-xs font-semibold hover:bg-emerald-100 disabled:opacity-50"
+              >
+                <Filter className="w-3.5 h-3.5" /> Simular importación
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLegacyImport(false)}
+                disabled={legacyBusy || serverSyncStatus !== 'ready'}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50"
+              >
+                <Database className="w-3.5 h-3.5" /> {legacyBusy ? 'Importando…' : 'Importar a PostgreSQL'}
+              </button>
+            </div>
+            {legacyPeek && (
+              <div className="text-xs text-slate-600 dark:text-slate-300">
+                {legacyPeek.total === 0 ? (
+                  <span>Este navegador no tiene datos heredados.</span>
+                ) : (
+                  <>
+                    <span className="font-semibold">Total detectado: {legacyPeek.total}</span>
+                    <ul className="mt-1 grid grid-cols-1 sm:grid-cols-2 gap-x-4">
+                      {legacyPeek.collections
+                        .filter((entry) => entry.found > 0)
+                        .map((entry) => (
+                          <li key={entry.collection}>
+                            {entry.collection}: <strong>{entry.found}</strong>
+                          </li>
+                        ))}
+                    </ul>
+                  </>
+                )}
+              </div>
+            )}
+            {legacyReport && (
+              <p className="text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/60 rounded-lg px-3 py-2">
+                {legacyReport}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeConfigTab === 'auditoria' && (
+        <div className="bg-white dark:bg-slate-900 p-5 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-4">
+          <div className="flex items-start justify-between gap-3 flex-wrap">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Historial de cambios</h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Quién creó, editó, cobró o eliminó cada registro. {auditTotal} evento(s) registrados.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadAudit(auditPage, auditFilters)}
+              disabled={auditLoading}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-sky-50 dark:hover:bg-slate-800 disabled:opacity-50"
+            >
+              <RotateCcw className={`w-3.5 h-3.5 ${auditLoading ? 'animate-spin' : ''}`} /> Actualizar
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+            <label className="text-xs text-slate-600 dark:text-slate-300">
+              Desde
+              <input
+                type="date"
+                value={auditFilters.from}
+                onChange={(e) => {
+                  setAuditPage(0);
+                  setAuditFilters((prev) => ({ ...prev, from: e.target.value }));
+                }}
+                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+              />
+            </label>
+            <label className="text-xs text-slate-600 dark:text-slate-300">
+              Hasta
+              <input
+                type="date"
+                value={auditFilters.to}
+                onChange={(e) => {
+                  setAuditPage(0);
+                  setAuditFilters((prev) => ({ ...prev, to: e.target.value }));
+                }}
+                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+              />
+            </label>
+            <label className="text-xs text-slate-600 dark:text-slate-300">
+              Colección
+              <select
+                value={auditFilters.entity}
+                onChange={(e) => {
+                  setAuditPage(0);
+                  setAuditFilters((prev) => ({ ...prev, entity: e.target.value }));
+                }}
+                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+              >
+                <option value="">Todas</option>
+                {Array.from(
+                  new Set([
+                    'patients', 'appointments', 'budgets', 'payments', 'charges',
+                    'expenses', 'cashClosings', 'seniatInvoices', 'clinicalImages',
+                    'prescriptions', 'consents', 'evolutions', 'intakeSubmissions',
+                    'catalogItems', 'rolePermissions', 'clinicConfig'
+                  ])
+                ).map((entity) => (
+                  <option key={entity} value={entity}>{entity}</option>
+                ))}
+              </select>
+            </label>
+            <label className="text-xs text-slate-600 dark:text-slate-300">
+              Acción
+              <select
+                value={auditFilters.action}
+                onChange={(e) => {
+                  setAuditPage(0);
+                  setAuditFilters((prev) => ({ ...prev, action: e.target.value }));
+                }}
+                className="mt-1 w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+              >
+                <option value="">Todas</option>
+                <option value="record.create">Creación</option>
+                <option value="record.update">Edición</option>
+                <option value="record.delete">Eliminación</option>
+                <option value="singleton.update">Configuración</option>
+                <option value="intake_token.create">Enlace de ficha</option>
+                <option value="workspace.sync.bulk">Importación masiva</option>
+              </select>
+            </label>
+          </div>
+
+          {auditError && (
+            <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">{auditError}</p>
+          )}
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-left text-slate-500 border-b border-slate-200 dark:border-slate-700">
+                  <th className="py-2 pr-3 font-semibold">Fecha</th>
+                  <th className="py-2 pr-3 font-semibold">Usuario</th>
+                  <th className="py-2 pr-3 font-semibold">Acción</th>
+                  <th className="py-2 pr-3 font-semibold">Colección</th>
+                  <th className="py-2 pr-3 font-semibold">Registro</th>
+                  <th className="py-2 font-semibold">Detalle</th>
+                </tr>
+              </thead>
+              <tbody>
+                {auditLoading && (
+                  <tr>
+                    <td colSpan={6} className="py-6 text-center text-slate-500">
+                      Cargando historial…
+                    </td>
+                  </tr>
+                )}
+                {!auditLoading && auditEntries.length === 0 && !auditError && (
+                  <tr>
+                    <td colSpan={6} className="py-6 text-center text-slate-500">
+                      No hay cambios registrados con estos filtros.
+                    </td>
+                  </tr>
+                )}
+                {!auditLoading &&
+                  auditEntries.map((entry) => {
+                    const amount = entry.detail
+                      ? ['amount', 'amountCents', 'totalUsd', 'totalBs']
+                          .map((key) => entry.detail?.[key])
+                          .find((value) => value !== undefined && value !== null)
+                      : undefined;
+                    return (
+                      <tr key={entry.id} className="border-b border-slate-100 dark:border-slate-800">
+                        <td className="py-2 pr-3 whitespace-nowrap text-slate-600 dark:text-slate-300">
+                          {new Date(entry.createdAt).toLocaleString('es-VE')}
+                        </td>
+                        <td className="py-2 pr-3 whitespace-nowrap">
+                          <span className="font-semibold text-slate-800 dark:text-slate-100">
+                            {entry.userName || entry.userId || 'Sistema'}
+                          </span>
+                          {entry.role && (
+                            <span className="ml-1 text-slate-400">({entry.role})</span>
+                          )}
+                        </td>
+                        <td className="py-2 pr-3 whitespace-nowrap">
+                          <span
+                            className={`px-1.5 py-0.5 rounded font-semibold ${
+                              entry.action === 'record.delete'
+                                ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300'
+                                : entry.action === 'record.create'
+                                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                  : 'bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-300'
+                            }`}
+                          >
+                            {entry.action}
+                          </span>
+                        </td>
+                        <td className="py-2 pr-3 text-slate-600 dark:text-slate-300">{entry.entity || '—'}</td>
+                        <td className="py-2 pr-3 font-mono text-[11px] text-slate-500">{entry.entityId || '—'}</td>
+                        <td className="py-2 text-slate-600 dark:text-slate-300">
+                          {amount !== undefined ? (
+                            <span className="font-semibold">{String(amount)}</span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <span className="text-xs text-slate-500">
+              Página {auditPage + 1} de {Math.max(1, Math.ceil(auditTotal / AUDIT_PAGE_SIZE))}
+            </span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setAuditPage((page) => Math.max(0, page - 1))}
+                disabled={auditPage === 0 || auditLoading}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold disabled:opacity-50"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" /> Anterior
+              </button>
+              <button
+                type="button"
+                onClick={() => setAuditPage((page) => page + 1)}
+                disabled={(auditPage + 1) * AUDIT_PAGE_SIZE >= auditTotal || auditLoading}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold disabled:opacity-50"
+              >
+                Siguiente <ChevronRight className="w-3.5 h-3.5" />
               </button>
             </div>
           </div>

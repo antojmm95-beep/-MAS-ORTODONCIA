@@ -3,6 +3,7 @@ import { useDental } from '../context/DentalContext';
 import { AppUserPublic, Doctor, DoctorLiquidation, UserAccountRole } from '../types/dental';
 import { calculateDoctorLiquidation } from '../utils/dentalCalc';
 import { USER_ACCOUNT_ROLES, getUserRoleLabel } from '../utils/authRoles';
+import { PASSWORD_MIN_LENGTH } from '../utils/passwordPolicy';
 import { 
   Stethoscope, 
   Plus, 
@@ -1262,16 +1263,16 @@ export const DoctoresView: React.FC = () => {
                 <span className="font-semibold text-slate-700 dark:text-slate-300">
                   {editingUser
                     ? 'Nueva Clave (dejar vacío para conservar la clave actual):'
-                    : 'Clave de Acceso (mínimo 6 caracteres) *:'}
+                    : 'Clave de Acceso (mínimo 12 caracteres) *:'}
                 </span>
                 <div className="relative">
                   <input
                     type={showUserFormPass ? 'text' : 'password'}
                     required={!editingUser}
-                    minLength={editingUser && !userFormPassword ? undefined : 6}
+                    minLength={editingUser && !userFormPassword ? undefined : PASSWORD_MIN_LENGTH}
                     value={userFormPassword}
                     onChange={(e) => setUserFormPassword(e.target.value)}
-                    placeholder="••••••"
+                    placeholder="••••••••••••"
                     className="w-full px-3 py-2 pr-9 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
                   />
                   <button

@@ -40,7 +40,10 @@ import {
   partitionValidCleanPatients,
   parsePatientsFromCoordinatePdfPages
 } from './patientImportParser';
-import { CORONA_SEED_PATIENTS } from '../data/coronaPatientsSeed';
+import {
+  ANONYMIZED_SEED_PATIENTS,
+  SEED_PATIENTS_WITH_ARTIFACTS
+} from '../data/anonymizedPatientsFixture';
 import { DEFAULT_CLINIC_CONFIG, INITIAL_PATIENTS } from '../data/mockData';
 import { CLINIC_BRAND_NAME, CLINIC_LOGO_PATH, resolveClinicLogoSrc } from './clinicBranding';
 import {
@@ -715,18 +718,27 @@ test('parsePatientsFromCoordinatePdfPages accurately pairs horizontally split Ex
   assert.equal(parsed[1].phone, '0426-5162620');
 });
 
-test('CORONA_SEED_PATIENTS contains only clean real patients with numeric IDs and zero X or PDF- artifacts', () => {
-  assert.ok(CORONA_SEED_PATIENTS.length >= 700);
-  for (const p of CORONA_SEED_PATIENTS) {
+test('el fixture anonimizado mantiene IDs numéricos limpios y pasa la validación estricta', () => {
+  assert.ok(ANONYMIZED_SEED_PATIENTS.length >= 700);
+  for (const p of ANONYMIZED_SEED_PATIENTS) {
     assert.ok(/^\d+$/.test(p.historyNumber || ''), `Expected purely numeric historyNumber, got ${p.historyNumber}`);
     assert.ok(!String(p.historyNumber).includes('PDF'), `Unexpected PDF- prefix in ${p.historyNumber}`);
     assert.ok(!/\bADMIN\b/i.test(p.name), `Unexpected ADMIN in patient name ${p.name}`);
     assert.equal(
       isValidCleanPatientRecord({ name: p.name, cedula: p.cedula, email: p.email }),
       true,
-      `Seed patient failed strict clean validation: ${p.historyNumber} ${p.name} ${p.cedula} ${p.email}`
+      `Fixture patient failed strict clean validation: ${p.historyNumber} ${p.name} ${p.cedula} ${p.email}`
     );
   }
+});
+
+test('la depuración descarta artefactos X y ADMIN del fixture', () => {
+  const { valid, rejected } = partitionValidCleanPatients(SEED_PATIENTS_WITH_ARTIFACTS);
+  // Los registros con nombre/cédula/correo inválidos se descartan; el historial
+  // "PDF-003" tiene datos demográficos válidos, así que se conserva.
+  assert.equal(rejected.length, 2);
+  assert.ok(valid.every((p) => p.name !== 'X' && p.name !== 'ADMIN'));
+  assert.ok(valid.some((p) => p.historyNumber === 'PDF-003'));
 });
 
 test('paginateList slices items accurately and clamps out-of-range page numbers', () => {

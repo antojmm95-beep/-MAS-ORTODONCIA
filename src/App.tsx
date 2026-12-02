@@ -95,6 +95,7 @@ const DentalAppMain: React.FC = () => {
         <QrPatientIntakeShell
           templateId={qrRoute.templateId}
           patientId={qrRoute.patientId}
+          intakeToken={qrRoute.intakeToken}
           onExitKioskMode={
             !qrRoute.isQrIntakeLocked && isPatientKioskLocked
               ? () => setIsPatientKioskLocked(false)

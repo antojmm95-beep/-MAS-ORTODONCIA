@@ -10,18 +10,22 @@
 
 `+ ORTODONCIA` es una **aplicación web de gestión odontológica** construida como **SPA (Single Page Application)** con React 19, empaquetada por Vite 8 y servida por un **servidor Express 4** escrito en TypeScript (ejecutado con `tsx`). Cubre historia clínica, agenda, odontodiagrama, presupuestos, pagos/facturación fiscal venezolana, consentimientos, récipes, reportes financieros y auto-registro de pacientes vía QR.
 
-La característica arquitectónica más importante: **el sistema es local-first**. El backend solo gestiona el **padrón de usuarios y la autenticación**; **toda la información clínica y financiera vive en `localStorage` del navegador**. No existe base de datos central ni API de datos de negocio.
+La característica arquitectónica más importante: **el sistema es centralizado**. Los datos clínicos y financieros viven en **PostgreSQL** (fuente única de verdad) y los binarios (radiografías, firmas, audios, STL) en **MinIO/S3** con URLs firmadas. El navegador solo conserva preferencias de interfaz y se mantiene sincronizado en vivo por SSE.
+
+> Actualización de esta revisión: se migró de "local-first con `localStorage`" a "PostgreSQL central + MinIO". Ver `docs/RUNBOOK.md` para la operación y `planVps.md` para el diseño de infraestructura.
 
 | Dimensión | Decisión de arquitectura |
 |---|---|
 | Tipo de aplicación | SPA React (un solo `index.html`, un solo `#root`) |
 | Enrutamiento | **Sin router**: navegación por estado (`currentTab`) + query params para deep-links |
 | Estado global | **Un único Context** (`DentalContext`) con ~140 acciones |
-| Backend | Express solo para auth/usuarios + servir el frontend |
-| Persistencia de negocio | `localStorage` (prefijo `dentalcloud_`) |
-| Persistencia de auth | Archivo JSON en disco (`./.data/users.json`) |
-| Base de datos / ORM | **Ninguna** |
-| Multi-usuario real | **No** (cada navegador tiene sus propios datos) |
+| Backend | Express: auth/usuarios + workspace de datos + archivos + kiosco público |
+| Persistencia de negocio | **PostgreSQL** (`app_records` JSONB + índices únicos de idempotencia) |
+| Persistencia de auth | **PostgreSQL** (`users`, `revoked_tokens`); hashes scrypt heredados se importan |
+| Binarios | **MinIO/S3** (bucket privado, URLs firmadas HMAC) |
+| Navegador | Solo preferencias de UI (`dentalcloud_dark`, tema); **sin datos clínicos** |
+| Multi-usuario real | **Sí** (SSE + ledger idempotente en la base) |
+| Clínica / multi-sede | `clinic_id` tomado de la **sesión**, no de un header del cliente |
 
 ---
 
@@ -244,6 +248,19 @@ usersFilePath   = resolveSafeUserStorePath(process.cwd())   // <cwd>/.data/users
 | POST | `/api/users` | `requireAuth` + `requireAdmin` | Crear usuario |
 | PUT | `/api/users/:id` | `requireAuth` + `requireAdmin` | Actualizar usuario |
 | DELETE | `/api/users/:id` | `requireAuth` + `requireAdmin` | Eliminar usuario |
+| GET | `/api/workspace` | `requireAuth` | Snapshot completo del workspace (con URLs firmadas) |
+| POST | `/api/workspace/sync` | `requireAuth` | Sincronización por diffs (upserts/bajas/singletons/folios) |
+| GET | `/api/workspace/events` | `requireAuth` | SSE con las colecciones modificadas por otros navegadores |
+| GET | `/api/workspace/folios` | `requireAuth` | Contadores de folios |
+| POST | `/api/files` | `requireAuth` | Subida de binario (raw o JSON) a MinIO/S3 |
+| GET | `/api/files/:id` | firma o `requireAuth` | Descarga con URL firmada o sesión |
+| DELETE | `/api/files/:id` | `requireAuth` | Baja lógica de un archivo |
+| POST | `/api/tokens` | `requireAuth` | Crear token de ficha pública (kiosco) |
+| GET | `/api/public/intake/:token` | token | Plantilla + marca (sin datos clínicos) |
+| POST | `/api/public/intake/:token` | token | **Solo inserta** una ficha pendiente |
+| GET | `/api/health` | — | Estado de PostgreSQL y almacenamiento |
+
+**Alcance de clínica:** `clinic_id` se toma de la **sesión autenticada** (`req.authClinicId`), no del header `X-Clinic-Id`, que solo queda como respaldo de desarrollo.
 
 ### 5.3 Montaje del frontend
 
@@ -269,26 +286,38 @@ usersFilePath   = resolveSafeUserStorePath(process.cwd())   // <cwd>/.data/users
 
 El sistema tiene **dos almacenes independientes**:
 
-### 6.1 Datos de negocio → `localStorage` (fuente de verdad)
+> Nota: "dos almacenes" ahora significa PostgreSQL (datos) y MinIO (binarios). La autenticación comparte el mismo PostgreSQL.
 
-- Una clave por colección, serializada como JSON, prefijo `dentalcloud_`.
-- Persistencia con un `useEffect` por colección (sin debounce).
+### 6.1 Datos de negocio → PostgreSQL (fuente de verdad)
 
-Claves principales:
+- Cada entidad es una fila de `app_records (clinic_id, collection, record_id, data jsonb)`.
+- Índices únicos parciales hacen **estructuralmente imposible** el doble registro de `charges`, pagos (por `idempotencyKey`, `treatmentRefId` y `receiptNumber`) y facturas.
+- Singletons (configuración, permisos, odontogramas, tasas) viven en `app_singletons`.
+- Los folios son monotonónicos en `folio_counters` (nunca retroceden al borrar).
+- El cliente sincroniza por diffs vía `POST /api/workspace/sync` y recibe cambios ajenos por `GET /api/workspace/events` (SSE).
 
-`dentalcloud_patients`, `_appointments`, `_budgets`, `_payments`, `_evolutions`, `_prescriptions`, `_consents`, `_custom_consent_templates`, `_wa_reminders`, `_odontograms`, `_odontogram_controls`, `_secuencias`, `_images`, `_doctors`, `_seniat_invoices`, `_expenses`, `_equipment`, `_descartables`, `_procedure_templates`, `_installment_plans`, `_catalog_items`, `_vademecum`, `_rate_history`, `_intake_templates`, `_intake_submissions`, `_blocked_slots`, `_liquidations`, `_clinic_config`, `_role_permissions`, `_cash_closings`, `_rate`, `_rates_multi`, `_dark`.
+**Saldo derivado:** `patients.balance` dejó de ser un campo mutable. Se calcula como `Σ cargos − Σ pagos` (`src/utils/patientBalances.ts`), de modo que dos dispositivos que cobran a la vez no se pisan.
 
-- **Migraciones manuales por flags** en storage (ej. `dentalcloud_patients_reset_v3`, `_cleanup_v4`, `_corona_pdf_seed_v5`, `_patients_purge_all_v6`, `_descartables_seed_v2`). Si el flag no está en `'done'`, se borran/repueblan las claves afectadas.
-- **Semillas:** `src/data/mockData.ts` (catálogo de 130+ tratamientos, vademécum, gastos, equipos, config por defecto) y `coronaPatientsSeed.ts` (padrón real migrado).
-- **Imágenes y firmas** se guardan como **dataURL base64** (`canvas.toDataURL`) dentro del propio JSON → riesgo de agotar la cuota de `localStorage` (~5–10 MB).
+### 6.2 Usuarios/credenciales → PostgreSQL
 
-### 6.2 Usuarios/credenciales → archivo JSON en disco
+- Tabla `users` con los hashes **scrypt** heredados (importados una vez desde `.data/users.json`, sin recrear contraseñas).
+- Sesiones HMAC con `jti`; revocación persistente en `revoked_tokens` (sobrevive reinicios).
+- `clinic_id` forma parte del registro y de la sesión.
 
-- `./.data/users.json` (creado en runtime, `mode 0o600`).
-- Registro interno: `{id, username, normalizedUsername, fullName, role, doctorId?, doctorName?, active, salt, passwordHash, createdAt, updatedAt, lastLoginAt?}`.
-- Sesiones revocadas: en memoria del proceso (`revokedTokenJtis: Set<string>`) → se pierde al reiniciar (los tokens caducan a las 12 h).
+### 6.3 Binarios → MinIO/S3
 
-### 6.3 Principales entidades de dominio (`src/types/dental.ts`)
+- Bucket privado; la base solo guarda metadatos en `file_objects`.
+- El navegador recibe URLs firmadas (`?expires=&sig=`), re-firmadas en cada carga del workspace.
+- Las firmas se materializan como data URL **solo al generar un PDF**, nunca en el estado persistido.
+- Al borrar un registro se marcan sus archivos como eliminados (sin objetos huérfanos servibles).
+
+### 6.4 Kiosco QR anónimo
+
+- `POST /api/tokens` (con sesión) crea un enlace con token de vigencia limitada.
+- `GET /api/public/intake/:token` devuelve solo la plantilla y la marca.
+- `POST /api/public/intake/:token` **solo inserta** una ficha pendiente; nunca lee datos clínicos.
+
+### 6.5 Principales entidades de dominio (`src/types/dental.ts`)
 
 | Entidad | Campos clave |
 |---|---|
@@ -400,18 +429,24 @@ Variables de entorno realmente leídas: `PORT`, `SESSION_SECRET`, `ADMIN_PASSCOD
 
 ## 11. Decisiones, limitaciones y deuda técnica
 
-1. **Sin backend de datos**: toda la información clínica vive en `localStorage` → no hay multi-dispositivo, concurrencia real entre recepción/doctor ni respaldo automático (solo export JSON manual).
-2. **Dependencias sin uso**: `@google/genai`, `three`, `motion` están en `dependencies` pero no se importan → pueden eliminarse.
-3. **Visor 3D STL/CAD-CAM no implementado** pese a aparecer en capturas y existir `ClinicalImage.stlDataBase64` y `three` en dependencias.
-4. **`PatientPortalView` huérfano**: implementado pero no enrutado en `App.tsx`.
-5. **Matriz de permisos casi decorativa**: solo `configurar_clinica` se aplica en la UI; las otras 9 capacidades se editan pero no bloquean.
-6. **Sin tests de UI** (no hay Testing Library/Playwright) y sin script npm para ejecutar los `node:test`.
-7. **`tsconfig` sin `strict`/`noUncheckedIndexedAccess`** → menor seguridad de tipos.
-8. **Imágenes como base64** en `localStorage` → riesgo de `QuotaExceededError`.
-9. **`./.data/users.json` no está en `.gitignore`** (no existe `.gitignore`) → riesgo de commitear hashes.
-10. **Folios basados en `array.length`** → pueden repetirse si se elimina un registro.
-11. **Sin rate-limit ni bloqueo de cuenta** en `/api/auth/login`.
-12. **`README.md` y `metadata.json`** siguen siendo los de la plantilla AI Studio (Gemini) y no describen la app real.
+Resueltas en la migración a PostgreSQL/MinIO:
+
+- ✅ **Backend de datos central**: PostgreSQL es fuente única; multi-dispositivo con SSE; respaldos vía `scripts/backup.sh`.
+- ✅ **Imágenes y firmas fuera del navegador**: MinIO/S3 con URLs firmadas; el navegador no guarda datos clínicos.
+- ✅ **PII fuera del repositorio**: `coronaPatientsSeed.ts` eliminado; los tests usan un fixture anonimizado.
+- ✅ **`.gitignore`** presente (`.data/`, `.env*`, `backups/`).
+- ✅ **Folios monotónicos** en `folio_counters`; **doble cobro imposible** por índices únicos.
+- ✅ **Rate-limit de login** y revocación de sesiones persistente.
+
+Pendiente:
+
+1. **Dependencias sin uso**: `@google/genai`, `three`, `motion` pueden eliminarse.
+2. **Visor 3D STL/CAD-CAM no implementado** pese a existir `ClinicalImage.stlDataBase64`.
+3. **`PatientPortalView` huérfano**: implementado pero no enrutado en `App.tsx`.
+4. **Matriz de permisos casi decorativa**: solo `configurar_clinica` se aplica en la UI; las otras capacidades se editan pero no bloquean en el servidor.
+5. **Sin tests de UI** (no hay Testing Library/Playwright); sí hay pruebas de lógica y de integridad de datos (`node:test`).
+6. **`tsconfig` sin `strict`/`noUncheckedIndexedAccess`** → menor seguridad de tipos.
+7. **`README.md` y `metadata.json`** siguen siendo los de la plantilla AI Studio (Gemini) y no describen la app real.
 
 ---
 

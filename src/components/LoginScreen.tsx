@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useDental } from '../context/DentalContext';
 import { ClinicLogoMark } from './ClinicLogoMark';
 import { CLINIC_BRAND_NAME } from '../utils/clinicBranding';
+import { PASSWORD_MIN_LENGTH, PASSWORD_POLICY_HINT } from '../utils/passwordPolicy';
 import {
   AlertCircle,
   Eye,
@@ -161,17 +162,17 @@ export const LoginScreen: React.FC = () => {
 
               <label className="block space-y-1 text-xs">
                 <span className="font-bold text-slate-700 dark:text-slate-300">
-                  Clave (mínimo 6 caracteres) *
+                  Clave (mínimo 12 caracteres) *
                 </span>
                 <div className="relative">
                   <input
                     type={showPassword ? 'text' : 'password'}
                     required
-                    minLength={6}
+                    minLength={PASSWORD_MIN_LENGTH}
                     autoComplete="new-password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="••••••••"
+                    placeholder="••••••••••••"
                     className="w-full px-3.5 py-2.5 pr-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800 text-xs outline-none focus:border-sky-500"
                   />
                   <button
@@ -183,6 +184,9 @@ export const LoginScreen: React.FC = () => {
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                  {PASSWORD_POLICY_HINT}
+                </p>
               </label>
 
               <label className="block space-y-1 text-xs">
@@ -192,11 +196,11 @@ export const LoginScreen: React.FC = () => {
                 <input
                   type={showPassword ? 'text' : 'password'}
                   required
-                  minLength={6}
+                  minLength={PASSWORD_MIN_LENGTH}
                   autoComplete="new-password"
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="••••••••"
+                  placeholder="••••••••••••"
                   className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800 text-xs outline-none focus:border-sky-500"
                 />
               </label>

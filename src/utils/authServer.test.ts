@@ -92,7 +92,7 @@ test('bootstrapInitialAdminRecord creates initial Administradora and blocks dupl
 
   const first = await bootstrapInitialAdminRecord(
     [],
-    { fullName: 'Dra. María Fernanda', username: 'admin.clinica', password: 'Password123' },
+    { fullName: 'Dra. María Fernanda', username: 'admin.clinica', password: 'TribuFavorita2026!' },
     ''
   );
   assert.equal(first.records.length, 1);
@@ -104,7 +104,7 @@ test('bootstrapInitialAdminRecord creates initial Administradora and blocks dupl
     () =>
       bootstrapInitialAdminRecord(
         first.records,
-        { fullName: 'Otra Admin', username: 'admin2', password: 'Password123' },
+        { fullName: 'Otra Admin', username: 'admin2', password: 'TribuFavorita2026!' },
         ''
       ),
     /configuración inicial ya fue completada/i
@@ -115,7 +115,7 @@ test('bootstrapInitialAdminRecord creates initial Administradora and blocks dupl
     () =>
       bootstrapInitialAdminRecord(
         [],
-        { fullName: 'Otra Admin', username: 'admin2', password: 'Password123' },
+        { fullName: 'Otra Admin', username: 'admin2', password: 'TribuFavorita2026!' },
         'passcode-from-env'
       ),
     /configuración inicial ya fue completada/i
@@ -125,12 +125,12 @@ test('bootstrapInitialAdminRecord creates initial Administradora and blocks dupl
 test('authenticateUserRecord verifies credentials, active status, and env passcode', async () => {
   const { records } = await bootstrapInitialAdminRecord(
     [],
-    { fullName: 'Admin Principal', username: 'Admin', password: 'MiClaveAdmin99' },
+    { fullName: 'Admin Principal', username: 'Admin', password: 'TribuFavorita2026!' },
     ''
   );
 
   // Case-insensitive username lookup
-  const ok = await authenticateUserRecord(records, 'admin', 'MiClaveAdmin99', '');
+  const ok = await authenticateUserRecord(records, 'admin', 'TribuFavorita2026!', '');
   assert.ok(ok);
   assert.equal(ok.user.role, 'administradora');
   assert.equal('passwordHash' in ok.user, false);
@@ -148,7 +148,7 @@ test('authenticateUserRecord verifies credentials, active status, and env passco
 test('create, update, suspend, and delete managed users for Doctor, Secretaria, and Administradora', async () => {
   const boot = await bootstrapInitialAdminRecord(
     [],
-    { fullName: 'Admin Clínica', username: 'admin', password: 'AdminPass123' },
+    { fullName: 'Admin Clínica', username: 'admin', password: 'TribuFavorita2026Xy' },
     ''
   );
   let records = boot.records;
@@ -158,7 +158,7 @@ test('create, update, suspend, and delete managed users for Doctor, Secretaria, 
   const docRes = await createManagedUserRecord(records, {
     username: 'dr.carlos',
     fullName: 'Dr. Carlos Méndez',
-    password: 'DoctorPass123',
+    password: 'TribuFavorita2026!D',
     role: 'doctor',
     doctorId: 'doc-101',
     doctorName: 'Dr. Carlos Méndez'
@@ -171,7 +171,7 @@ test('create, update, suspend, and delete managed users for Doctor, Secretaria, 
   const secRes = await createManagedUserRecord(records, {
     username: 'sec.laura',
     fullName: 'Laura Gómez',
-    password: 'SecrePass123',
+    password: 'TribuFavorita2026!S',
     role: 'secretaria'
   });
   records = secRes.records;
@@ -184,7 +184,7 @@ test('create, update, suspend, and delete managed users for Doctor, Secretaria, 
       createManagedUserRecord(records, {
         username: 'DR.CARLOS',
         fullName: 'Otro',
-        password: 'Password123',
+        password: 'TribuFavorita2026!',
         role: 'doctor'
       }),
     /ya está registrado/i
@@ -198,7 +198,7 @@ test('create, update, suspend, and delete managed users for Doctor, Secretaria, 
     adminId
   );
   records = suspended.records;
-  assert.equal(await authenticateUserRecord(records, 'sec.laura', 'SecrePass123', ''), null);
+  assert.equal(await authenticateUserRecord(records, 'sec.laura', 'TribuFavorita2026!S', ''), null);
 
   // Update doctor password -> new password works, old fails
   const updatedDoc = await updateManagedUserRecord(
@@ -208,7 +208,7 @@ test('create, update, suspend, and delete managed users for Doctor, Secretaria, 
     adminId
   );
   records = updatedDoc.records;
-  assert.equal(await authenticateUserRecord(records, 'dr.carlos', 'DoctorPass123', ''), null);
+  assert.equal(await authenticateUserRecord(records, 'dr.carlos', 'TribuFavorita2026!D', ''), null);
   assert.ok(await authenticateUserRecord(records, 'dr.carlos', 'NuevaClaveDoc456', ''));
 
   // Protect last active administradora from self-delete or demotion
@@ -236,7 +236,7 @@ test('resolveSafeUserStorePath and file persistence store and read back safely',
 
     const boot = await bootstrapInitialAdminRecord(
       [],
-      { fullName: 'Admin Test', username: 'admintest', password: 'TestPassword99' },
+      { fullName: 'Admin Test', username: 'admintest', password: 'TribuFavorita2026!' },
       ''
     );
     await writeUserStoreFile(dataDir, filePath, boot.records);

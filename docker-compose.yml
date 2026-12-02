@@ -1,0 +1,122 @@
+# =============================================================================
+# + Ortodoncia — Postgres centralizado + MinIO (S3 compatible)
+# =============================================================================
+# Levantar todo:
+#   cp .env.example .env
+#   docker compose up -d --build
+#
+# La app queda en http://localhost:3000 (detrás de Caddy en producción).
+# Postgres no expone su puerto al exterior; MinIO solo expone consola/API en
+# localhost para administración.
+# =============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-mas_ortodoncia}
+      POSTGRES_USER: ${POSTGRES_USER:-mas_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD en .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mas_app} -d ${POSTGRES_DB:-mas_ortodoncia}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - internal
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY_ID:?Defina S3_ACCESS_KEY_ID en .env}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_ACCESS_KEY:?Defina S3_SECRET_ACCESS_KEY en .env}
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - internal
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 ${S3_ACCESS_KEY_ID} ${S3_SECRET_ACCESS_KEY} &&
+      mc mb --ignore-existing local/${S3_BUCKET:-mas-ortodoncia} &&
+      mc anonymous set none local/${S3_BUCKET:-mas-ortodoncia} &&
+      echo 'Bucket listo (privado).'
+      "
+    networks:
+      - internal
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: postgres://${POSTGRES_USER:-mas_app}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-mas_ortodoncia}
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: ${S3_BUCKET:-mas-ortodoncia}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_FORCE_PATH_STYLE: "true"
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
+      UPLOAD_DIR: /app/.data/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    volumes:
+      - app_data:/app/.data
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks:
+      - internal
+
+  # Reverse proxy con HTTPS automático. Descomente y configure DOMAIN en .env
+  # cuando tenga dominio apuntando al servidor.
+  # caddy:
+  #   image: caddy:2-alpine
+  #   restart: unless-stopped
+  #   ports:
+  #     - "80:80"
+  #     - "443:443"
+  #   environment:
+  #     DOMAIN: ${DOMAIN:?Defina DOMAIN en .env}
+  #   volumes:
+  #     - ./Caddyfile:/etc/caddy/Caddyfile:ro
+  #     - caddy_data:/data
+  #     - caddy_config:/config
+  #   depends_on:
+  #     - app
+  #   networks:
+  #     - internal
+
+volumes:
+  postgres_data:
+  minio_data:
+  app_data:
+  # caddy_data:
+  # caddy_config:
+
+networks:
+  internal:
+    driver: bridge

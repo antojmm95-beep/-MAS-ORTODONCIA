@@ -1,0 +1,20 @@
+# Dependencias y artefactos
+node_modules/
+dist/
+server.js
+*.log
+
+# Secretos y datos locales
+.env
+.env.*
+!.env.example
+.data/
+backups/
+uploads/
+*.dump
+*.tar.gz
+
+# Sistema / editor
+.DS_Store
+.vscode/
+.idea/

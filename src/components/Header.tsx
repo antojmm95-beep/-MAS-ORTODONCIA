@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useDental } from '../context/DentalContext';
 import { ClinicLogoMark } from './ClinicLogoMark';
+import { ChangePasswordModal } from './ChangePasswordModal';
 import { CLINIC_BRAND_NAME } from '../utils/clinicBranding';
 import { getUserRoleLabel } from '../utils/authRoles';
 import { 
@@ -11,6 +12,7 @@ import {
   Printer,
   ArrowLeft,
   LogOut,
+  KeyRound,
   ShieldCheck
 } from 'lucide-react';
 
@@ -36,6 +38,8 @@ export const Header: React.FC<HeaderProps> = ({ onOpenNewAppointment, onOpenNewP
     currentUser,
     logoutSession
   } = useDental();
+
+  const [showPasswordModal, setShowPasswordModal] = useState(false);
 
   return (
     <header className="sticky top-0 z-30 bg-white/95 dark:bg-[var(--app-chrome-surface-dark)]/95 backdrop-blur-xs border-b border-sky-200/70 dark:border-sky-900/40 transition-colors print:hidden">
@@ -174,6 +178,16 @@ export const Header: React.FC<HeaderProps> = ({ onOpenNewAppointment, onOpenNewP
               </div>
               <button
                 type="button"
+                onClick={() => setShowPasswordModal(true)}
+                aria-label="Cambiar mi clave"
+                title="Cambiar mi clave"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-sky-700 dark:text-sky-300 bg-sky-50 hover:bg-sky-100 dark:bg-sky-950/40 dark:hover:bg-sky-900/50 border border-sky-200 dark:border-sky-800 rounded-xl transition whitespace-nowrap"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">Mi clave</span>
+              </button>
+              <button
+                type="button"
                 onClick={logoutSession}
                 aria-label="Cerrar sesión"
                 title={`Cerrar sesión (${currentUser.fullName})`}
@@ -187,6 +201,11 @@ export const Header: React.FC<HeaderProps> = ({ onOpenNewAppointment, onOpenNewP
         </div>
 
       </div>
+
+      <ChangePasswordModal
+        isOpen={showPasswordModal}
+        onClose={() => setShowPasswordModal(false)}
+      />
     </header>
   );
 };

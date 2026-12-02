@@ -1,0 +1,27 @@
+{
+  "name": "+ Ortodoncia",
+  "dockerComposeFile": [
+    "../docker-compose.yml",
+    "../docker-compose.dev.yml",
+    "docker-compose.yml"
+  ],
+  "service": "workspace",
+  "runServices": ["postgres", "minio", "minio-init", "workspace"],
+  "workspaceFolder": "/workspace",
+  "forwardPorts": [3000],
+  "portsAttributes": {
+    "3000": {
+      "label": "Aplicación de desarrollo"
+    }
+  },
+  "initializeCommand": "if [ ! -f .env ]; then cp .env.example .env; fi",
+  "postCreateCommand": "npm ci --legacy-peer-deps --no-audit --no-fund",
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "typescript.tsdk": "node_modules/typescript/lib"
+      }
+    }
+  },
+  "remoteUser": "node"
+}

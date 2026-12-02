@@ -4,6 +4,7 @@ import { Medication, MedicalPrescription, VademecumMedication } from '../types/d
 import { EmptyPatientState } from './EmptyPatientState';
 import { RecipeDispatchMode, RecipeDocumentModal } from './RecipeDocumentModal';
 import { resolvePatientWhatsAppPhone } from '../utils/dentalCalc';
+import { resolveAssetDataUrl } from '../utils/assetStorage';
 import {
   exportRecipePdf,
   formatRecipeDisplayDate,
@@ -305,13 +306,15 @@ export const RecipesView: React.FC = () => {
   const getRxMpps = (rx: MedicalPrescription): string =>
     resolveRecipeMpps(rx, doctors, activeDoctor || undefined);
 
-  const handleDownloadActivePdf = (rx: MedicalPrescription) => {
+  const handleDownloadActivePdf = async (rx: MedicalPrescription) => {
     if (!selectedPatient) return;
     const matchedDoc = doctors.find((d) =>
       d.name.toLowerCase().includes(rx.doctorName.replace(/^(Dr\.|Dra\.)\s*/i, '').trim().toLowerCase())
     );
+    // La firma vive en MinIO y se materializa solo para el PDF.
+    const signature = await resolveAssetDataUrl(rx.signatureDataUrl);
     const filename = exportRecipePdf({
-      rx,
+      rx: signature ? { ...rx, signatureDataUrl: signature } : rx,
       patient: selectedPatient,
       doctor: {
         name: rx.doctorName,

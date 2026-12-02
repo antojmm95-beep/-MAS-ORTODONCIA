@@ -2,6 +2,8 @@ export interface QrIntakeRouteState {
   isQrIntakeLocked: boolean;
   templateId?: string;
   patientId?: string;
+  /** Token del enlace público que autoriza a insertar una ficha sin sesión. */
+  intakeToken?: string;
 }
 
 export interface ResolvedQrOrigin {
@@ -91,6 +93,7 @@ export function parseQrIntakeRoute(search: string, pathname = '/'): QrIntakeRout
   const historiaQrParam = params.get('historia_qr')?.trim() || '';
   const pacienteParam = params.get('paciente')?.trim() || params.get('id')?.trim() || '';
   const modoParam = params.get('modo')?.trim().toLowerCase() || '';
+  const tokenParam = params.get('t')?.trim() || '';
   const cleanPath = (pathname || '/').toLowerCase();
 
   const isLocked =
@@ -108,7 +111,8 @@ export function parseQrIntakeRoute(search: string, pathname = '/'): QrIntakeRout
   return {
     isQrIntakeLocked: true,
     templateId: fichaParam || undefined,
-    patientId: historiaQrParam || pacienteParam || undefined
+    patientId: historiaQrParam || pacienteParam || undefined,
+    intakeToken: tokenParam || undefined
   };
 }
 
@@ -116,13 +120,17 @@ export function buildQrIntakeShareUrl(
   origin: string,
   templateId: string,
   patientId?: string,
-  configuredPublicUrl?: string
+  configuredPublicUrl?: string,
+  intakeToken?: string
 ): string {
   const { origin: base } = resolvePublicQrOrigin(origin, configuredPublicUrl);
   const qs = new URLSearchParams();
   qs.set('ficha', templateId || 'tpl-anamnesis-general');
   if (patientId) {
     qs.set('paciente', patientId);
+  }
+  if (intakeToken) {
+    qs.set('t', intakeToken);
   }
   return `${base}/?${qs.toString()}`;
 }

@@ -7,6 +7,8 @@ export interface AppUserPublic {
   username: string;
   fullName: string;
   role: UserAccountRole;
+  /** Clínica a la que pertenece el usuario: alcance de todos sus datos. */
+  clinicId?: string;
   doctorId?: string;
   doctorName?: string;
   active: boolean;
@@ -371,6 +373,7 @@ export interface ClinicalImage {
   date: string;
   url: string;
   stlDataBase64?: string;
+  stlFileUrl?: string;
   notes?: string;
   toothNumber?: number;
 }
@@ -450,7 +453,12 @@ export interface PaymentReceipt {
   method: 'efectivo' | 'tarjeta_debito' | 'tarjeta_credito' | 'transferencia' | 'zelle' | 'pago_movil' | 'binance' | 'paypal' | 'vale_abono';
   reference: string;
   concept: string;
+  /** Responsable declarado del cobro; lo escribe el operador. */
   cashierName: string;
+  /** Quién registró el cobro en la sesión. Lo sella el servidor, no el cliente. */
+  collectedByUserId?: string;
+  collectedByName?: string;
+  collectedAt?: string;
   notes?: string;
   isAbonoVale?: boolean;
   saldoAFavorUtilizado?: number;
@@ -856,7 +864,12 @@ export interface CashClosingRecord {
   startDate: string;
   endDate: string;
   createdAt: string;
+  /** Responsable declarado del cierre; lo escribe el operador. */
   cashierName: string;
+  /** Quién registró el cierre en la sesión. Lo sella el servidor. */
+  collectedByUserId?: string;
+  collectedByName?: string;
+  collectedAt?: string;
   receiptsCount: number;
   invoicesCount: number;
   expensesCount: number;

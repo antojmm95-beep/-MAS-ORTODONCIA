@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useDental } from '../context/DentalContext';
 import { IntakeFormField } from '../types/dental';
 import {
@@ -31,6 +31,7 @@ export const FichasIngresoView: React.FC = () => {
     createIntakeTemplate,
     submitIntakeForm,
     createPatientFromIntake,
+    createIntakeShareLink,
     registerPatientFromQrIntake,
     clinicConfig,
     updateClinicConfig,
@@ -73,11 +74,40 @@ export const FichasIngresoView: React.FC = () => {
 
   const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
   const resolvedOriginInfo = resolvePublicQrOrigin(currentOrigin, clinicConfig.publicQrBaseUrl);
+
+  // Token del enlace público: sin él, el kiosco solo podría guardar en el
+  // navegador. Con él, la ficha del paciente entra directo a PostgreSQL.
+  const [intakeLinkToken, setIntakeLinkToken] = useState<string | null>(null);
+  const [intakeLinkExpiry, setIntakeLinkExpiry] = useState<string | null>(null);
+  const [isGeneratingLink, setIsGeneratingLink] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setIsGeneratingLink(true);
+    createIntakeShareLink({ templateId: activeTemplate?.id || 'tpl-anamnesis-general' })
+      .then((link) => {
+        if (cancelled) return;
+        setIntakeLinkToken(link.token);
+        setIntakeLinkExpiry(link.expiresAt);
+      })
+      .catch(() => {
+        // Sin servidor disponible se mantiene el enlace básico (modo local).
+      })
+      .finally(() => {
+        if (!cancelled) setIsGeneratingLink(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTemplate?.id]);
+
   const shareUrl = buildQrIntakeShareUrl(
     currentOrigin,
     activeTemplate?.id || 'tpl-anamnesis-general',
     undefined,
-    clinicConfig.publicQrBaseUrl
+    clinicConfig.publicQrBaseUrl,
+    intakeLinkToken || undefined
   );
   const qrImgUrl = buildQrDataUrl(shareUrl, { width: 160, margin: 1 });
 
@@ -276,6 +306,23 @@ export const FichasIngresoView: React.FC = () => {
                 Escanea con el celular del paciente o envíalo por WhatsApp.
                 <strong className="block text-sky-700 dark:text-sky-300 mt-0.5">
                   Acceso restringido: solo abre el llenado de Historia Clínica, sin acceso al resto del sistema.
+                </strong>
+                <strong
+                  className={`block mt-1 ${
+                    intakeLinkToken
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                  }`}
+                >
+                  {intakeLinkToken
+                    ? `Enlace seguro activo: la ficha entra directo a PostgreSQL${
+                        intakeLinkExpiry
+                          ? ` (vence ${new Date(intakeLinkExpiry).toLocaleDateString('es-VE')})`
+                          : ''
+                      }.`
+                    : isGeneratingLink
+                      ? 'Generando enlace seguro…'
+                      : 'Sin enlace seguro: el servidor no respondió. Reintente luego.'}
                 </strong>
               </p>
             </div>

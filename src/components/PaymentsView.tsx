@@ -692,6 +692,14 @@ _${clinicConfig.clinicName || '+ Ortodoncia'}_`;
                       </td>
                       <td className="py-2.5 px-3 font-sans uppercase border-r border-slate-100 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                         {p.cashierName || (clinicConfig.clinicName || '+ ORTODONCIA').toUpperCase()}
+                        {p.collectedByName && (
+                          <div className="text-[10px] normal-case font-normal text-slate-400 dark:text-slate-500">
+                            Registrado por {p.collectedByName}
+                            {p.collectedAt
+                              ? ` · ${new Date(p.collectedAt).toLocaleString('es-VE')}`
+                              : ''}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-center">
                         <div className="flex items-center justify-center gap-1.5" onClick={(e) => e.stopPropagation()}>
@@ -1306,6 +1314,14 @@ _${clinicConfig.clinicName || '+ Ortodoncia'}_`;
                           </td>
                           <td className="py-2.5 px-3 font-sans text-slate-700 dark:text-slate-300">
                             {c.cashierName}
+                            {c.collectedByName && (
+                              <div className="text-[10px] font-normal text-slate-400 dark:text-slate-500">
+                                Registrado por {c.collectedByName}
+                                {c.collectedAt
+                                  ? ` · ${new Date(c.collectedAt).toLocaleString('es-VE')}`
+                                  : ''}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 text-center">
                             <div className="inline-flex items-center gap-1">

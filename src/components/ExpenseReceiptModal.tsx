@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ClinicConfig, ClinicExpense } from '../types/dental';
 import { ClinicLogoMark } from './ClinicLogoMark';
 import { CLINIC_BRAND_NAME } from '../utils/clinicBranding';
+import { resolveAssetDataUrl } from '../utils/assetStorage';
 import {
   EXPENSE_CATEGORY_LABELS,
   buildExpenseReceiptPdfFilename,
@@ -167,11 +168,13 @@ export const ExpenseReceiptModal: React.FC<ExpenseReceiptModalProps> = ({
     setStatusMessage('Datos de sustento guardados en el libro contable.');
   };
 
-  const handleDownloadPdf = () => {
+  const handleDownloadPdf = async () => {
     const updated = buildUpdatedExpense();
     onSaveExpenseDetails(updated);
+    // La firma está en MinIO: se resuelve solo para incrustarla en el PDF.
+    const resolvedSignature = await resolveAssetDataUrl(updated.receiverSignatureDataUrl);
     const filename = exportExpenseReceiptPdf({
-      expense: updated,
+      expense: resolvedSignature ? { ...updated, receiverSignatureDataUrl: resolvedSignature } : updated,
       clinicConfig,
       exchangeRate,
       issuerName

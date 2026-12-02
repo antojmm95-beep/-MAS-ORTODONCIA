@@ -16,6 +16,7 @@ import {
   formatRecipeWhatsAppText,
   resolveRecipeMpps
 } from '../utils/recipePdfExport';
+import { resolveAssetDataUrl } from '../utils/assetStorage';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -125,9 +126,21 @@ export const RecipeDocumentModal: React.FC<RecipeDocumentModalProps> = ({
     patientName: rx.patientName
   });
 
-  const handleDownloadPdf = () => {
+  /**
+   * La firma del doctor se guarda en MinIO. Antes de generar cualquier PDF se
+   * trae como data URL, sin tocar el registro persistido.
+   */
+  const withResolvedSignature = async (
+    source: MedicalPrescription
+  ): Promise<MedicalPrescription> => {
+    const signature = await resolveAssetDataUrl(source.signatureDataUrl);
+    return signature ? { ...source, signatureDataUrl: signature } : source;
+  };
+
+  const handleDownloadPdf = async () => {
+    const pdfRx = await withResolvedSignature(rx);
     const filename = exportRecipePdf({
-      rx,
+      rx: pdfRx,
       patient,
       doctor: doctorInfo,
       clinicConfig
@@ -155,7 +168,7 @@ export const RecipeDocumentModal: React.FC<RecipeDocumentModalProps> = ({
     typeof navigator.share === 'function' &&
     typeof navigator.canShare === 'function';
 
-  const handleOpenWhatsApp = () => {
+  const handleOpenWhatsApp = async () => {
     if (!isPatientNotifiable(patient)) {
       showToast('Envío bloqueado: el paciente figura como inactivo o fallecido.');
       return;
@@ -172,8 +185,9 @@ export const RecipeDocumentModal: React.FC<RecipeDocumentModalProps> = ({
 
     let downloadedName: string | null = null;
     if (attachPdfOnSend) {
+      const pdfRx = await withResolvedSignature(rx);
       const { doc, filename } = buildRecipePdfFile({
-        rx,
+        rx: pdfRx,
         patient,
         doctor: doctorInfo,
         clinicConfig
@@ -204,8 +218,9 @@ export const RecipeDocumentModal: React.FC<RecipeDocumentModalProps> = ({
       showToast('Envío bloqueado: el paciente figura como inactivo o fallecido.');
       return;
     }
+    const pdfRx = await withResolvedSignature(rx);
     const { file, filename } = buildRecipePdfFile({
-      rx,
+      rx: pdfRx,
       patient,
       doctor: doctorInfo,
       clinicConfig
@@ -223,14 +238,15 @@ export const RecipeDocumentModal: React.FC<RecipeDocumentModalProps> = ({
         if (err instanceof Error && err.name === 'AbortError') return;
       }
     }
-    exportRecipePdf({ rx, patient, doctor: doctorInfo, clinicConfig });
+    exportRecipePdf({ rx: pdfRx, patient, doctor: doctorInfo, clinicConfig });
     showToast(`PDF ${filename} descargado`);
   };
 
-  const handleOpenEmail = () => {
+  const handleOpenEmail = async () => {
     if (attachPdfOnSend) {
+      const pdfRx = await withResolvedSignature(rx);
       const filename = exportRecipePdf({
-        rx,
+        rx: pdfRx,
         patient,
         doctor: doctorInfo,
         clinicConfig

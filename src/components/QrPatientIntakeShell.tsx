@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useDental } from '../context/DentalContext';
+import { IntakeSubmission, Patient } from '../types/dental';
 import { ClinicLogoMark } from './ClinicLogoMark';
 import {
   buildClinicHandoffUrl,
@@ -7,6 +8,8 @@ import {
   resolvePublicQrOrigin
 } from '../utils/qrIntakeMode';
 import { buildQrDataUrl } from '../utils/qrCode';
+import { submitPublicIntake, fetchPublicIntakeContext } from '../data/api/intake';
+import type { IntakeFormTemplate } from '../types/dental';
 import {
   AlertCircle,
   CheckCircle2,
@@ -24,6 +27,8 @@ import {
 interface QrPatientIntakeShellProps {
   templateId?: string;
   patientId?: string;
+  /** Token del enlace público: permite enviar la ficha sin sesión. */
+  intakeToken?: string;
   onExitKioskMode?: () => void;
 }
 
@@ -57,20 +62,50 @@ function formatClinicWhatsAppHref(rawPhone: string, countryCode: string, message
 export const QrPatientIntakeShell: React.FC<QrPatientIntakeShellProps> = ({
   templateId,
   patientId,
+  intakeToken,
   onExitKioskMode
 }) => {
   const [confirmExitKiosk, setConfirmExitKiosk] = useState(false);
+  const [publicTemplate, setPublicTemplate] = useState<IntakeFormTemplate | null>(null);
+  const [publicError, setPublicError] = useState<string | null>(null);
   const {
     clinicConfig,
     intakeTemplates,
     patients,
+    currentUser,
     registerPatientFromQrIntake,
     showToast
   } = useDental();
 
+  /**
+   * Kiosco sin sesión: las plantillas no están en el estado local, así que se
+   * pide al servidor solo la definición del formulario y la marca de la clínica.
+   */
+  useEffect(() => {
+    if (!intakeToken || currentUser) return;
+    let cancelled = false;
+    fetchPublicIntakeContext(intakeToken)
+      .then((context) => {
+        if (cancelled) return;
+        if (context.template) setPublicTemplate(context.template);
+        else setPublicError('La plantilla de esta ficha ya no está disponible.');
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        setPublicError(
+          error instanceof Error ? error.message : 'No se pudo validar el enlace de la ficha.'
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [intakeToken, currentUser]);
+
   const activeTemplate =
     intakeTemplates.find((t) => t.id === templateId) ||
-    intakeTemplates[0];
+    intakeTemplates[0] ||
+    publicTemplate ||
+    undefined;
 
   const linkedPatient = patientId
     ? patients.find((p) => p.id === patientId)
@@ -191,12 +226,84 @@ export const QrPatientIntakeShell: React.FC<QrPatientIntakeShellProps> = ({
     clearSignature();
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  /**
+   * Envía la ficha por el camino correcto:
+   * - Con token público y sin sesión → endpoint anónimo (solo inserta).
+   * - Con sesión (recepción capturando la ficha) → flujo normal del contexto.
+   */
+  const persistIntake = async (
+    payload: QrPatientIntakePayload,
+    signatureDataUrl?: string
+  ): Promise<{ patient: Patient; submission: IntakeSubmission; isExisting: boolean }> => {
+    if (intakeToken && !currentUser) {
+      await submitPublicIntake(intakeToken, {
+        templateId: payload.templateId,
+        templateName: payload.templateName,
+        name: payload.name,
+        cedula: payload.cedula,
+        phone: payload.phone,
+        email: payload.email,
+        birthDate: payload.birthDate,
+        allergies: payload.allergies,
+        systemicConditions: payload.systemicConditions,
+        answers: payload.answers || {},
+        signatureDataUrl
+      });
+
+      // El kiosco no recibe datos clínicos: la recepción verá la ficha por SSE.
+      // Este objeto solo alimenta la pantalla de agradecimiento del kiosco.
+      const now = new Date();
+      const syntheticPatient = {
+        id: `kiosk-${now.getTime()}`,
+        historyNumber: '—',
+        name: payload.name,
+        cedula: payload.cedula,
+        phone: payload.phone,
+        email: payload.email,
+        birthDate: payload.birthDate || '',
+        age: 0,
+        gender: payload.gender || 'F',
+        address: '',
+        allergies: [],
+        regularMedications: [],
+        systemicConditions: [],
+        emergencyContact: { name: '', phone: '', relationship: '' },
+        bloodType: '',
+        balance: 0,
+        totalBilled: 0
+      } as unknown as Patient;
+      const syntheticSubmission: IntakeSubmission = {
+        id: `kiosk-sub-${now.getTime()}`,
+        templateId: payload.templateId,
+        templateName: payload.templateName,
+        patientName: payload.name,
+        cedula: payload.cedula,
+        phone: payload.phone,
+        email: payload.email,
+        birthDate: payload.birthDate,
+        allergies: payload.allergies,
+        systemicConditions: payload.systemicConditions,
+        answers: payload.answers || {},
+        submittedAt: now.toLocaleString('es-VE'),
+        status: 'pendiente_revision'
+      };
+      return { patient: syntheticPatient, submission: syntheticSubmission, isExisting: false };
+    }
+
+    return registerPatientFromQrIntake({ ...payload, signatureDataUrl });
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
     if (!pName.trim() || !pCedula.trim() || !pPhone.trim()) {
       setFormError('Por favor complete Nombre y Apellidos, Cédula/Documento y Teléfono de contacto.');
+      return;
+    }
+
+    if (intakeToken && !currentUser && !activeTemplate) {
+      setFormError('El enlace de la ficha ya no es válido. Solicite un nuevo código en recepción.');
       return;
     }
 
@@ -237,10 +344,18 @@ export const QrPatientIntakeShell: React.FC<QrPatientIntakeShellProps> = ({
       answers: mergedAnswers
     };
 
-    const { patient, submission, isExisting } = registerPatientFromQrIntake({
-      ...payload,
-      signatureDataUrl
-    });
+    let persisted: { patient: Patient; submission: IntakeSubmission; isExisting: boolean };
+    try {
+      persisted = await persistIntake(payload, signatureDataUrl);
+    } catch (error) {
+      setFormError(
+        error instanceof Error
+          ? error.message
+          : 'No se pudo enviar la ficha. Verifique su conexión e intente nuevamente.'
+      );
+      return;
+    }
+    const { patient, submission, isExisting } = persisted;
 
     const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
     const { origin: publicOrigin } = resolvePublicQrOrigin(
@@ -418,6 +533,13 @@ export const QrPatientIntakeShell: React.FC<QrPatientIntakeShellProps> = ({
                 Complete sus datos personales, alergias, condiciones médicas y firma digital. No requiere usuario ni contraseña: al enviar quedará registrado directamente en su historia clínica.
               </p>
             </div>
+
+            {publicError && (
+              <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs font-semibold text-amber-800 dark:text-amber-300 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{publicError}</span>
+              </div>
+            )}
 
             {formError && (
               <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-rose-700 dark:text-rose-300 flex items-center gap-2">

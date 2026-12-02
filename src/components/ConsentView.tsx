@@ -18,6 +18,7 @@ import {
   sanitizeConsentLines
 } from '../utils/consentDocument';
 import { exportConsentPdf } from '../utils/consentPdfExport';
+import { resolveAssetDataUrl } from '../utils/assetStorage';
 import { resolveDoctorCredentials } from '../utils/budgetDocument';
 import { EmptyPatientState } from './EmptyPatientState';
 import { ClinicLogoMark } from './ClinicLogoMark';
@@ -335,7 +336,7 @@ export const ConsentView: React.FC = () => {
     setPatientSigned(true);
   };
 
-  const handleLoadSavedConsentForEdit = (saved: InformedConsent) => {
+  const handleLoadSavedConsentForEdit = async (saved: InformedConsent) => {
     const targetType = saved.customTemplateId || saved.procedureType;
     const restoredOverride = buildEditableOverrideFromConsent(saved, customConsentTemplates);
     const savedDocCreds = resolveDoctorCredentials(saved.doctorName, doctors, {
@@ -366,8 +367,11 @@ export const ConsentView: React.FC = () => {
     setEditingConsentId(saved.id);
     setIsEditingContent(true);
     setPatientSigned(false);
-    setSignatureData(saved.patientSignature || null);
-    setTimeout(() => paintSignatureOnCanvas(saved.patientSignature || null), 40);
+    // La firma está en MinIO: se trae solo a la vista de edición, nunca al estado
+    // persistido (así no se vuelve a subir como archivo nuevo).
+    const editableSignature = await resolveAssetDataUrl(saved.patientSignature);
+    setSignatureData(editableSignature || null);
+    setTimeout(() => paintSignatureOnCanvas(editableSignature || null), 40);
     showToast(`Cargado ${saved.folio} para editar y agregar información`);
   };
 
@@ -381,8 +385,9 @@ export const ConsentView: React.FC = () => {
     clearSignature();
   };
 
-  const handleDownloadCurrentPdf = () => {
+  const handleDownloadCurrentPdf = async () => {
     if (!selectedPatient) return;
+    const signatureForPdf = await resolveAssetDataUrl(signatureData);
     const filename = exportConsentPdf({
       folio: editingConsentRecord?.folio,
       procedureType,
@@ -396,7 +401,7 @@ export const ConsentView: React.FC = () => {
       },
       formState,
       clinicConfig,
-      signatureDataUrl: signatureData,
+      signatureDataUrl: signatureForPdf,
       generatedDateText: editingConsentRecord?.signedDate || generatedLongDate,
       templateOverride,
       customTemplates: customConsentTemplates
@@ -404,7 +409,7 @@ export const ConsentView: React.FC = () => {
     showToast(`PDF generado: ${filename}`);
   };
 
-  const handleDownloadSavedPdf = (saved: InformedConsent) => {
+  const handleDownloadSavedPdf = async (saved: InformedConsent) => {
     if (!selectedPatient) return;
     const savedDocCreds = resolveDoctorCredentials(saved.doctorName, doctors, {
       colegiado: saved.doctorColegiado,
@@ -432,6 +437,8 @@ export const ConsentView: React.FC = () => {
       implantIdentification: saved.implantIdentification || ''
     };
     const savedOverride = buildEditableOverrideFromConsent(saved, customConsentTemplates);
+    // La firma vive en MinIO: se materializa solo para incrustarla en el PDF.
+    const savedSignature = await resolveAssetDataUrl(saved.patientSignature);
     const filename = exportConsentPdf({
       folio: saved.folio,
       procedureType: saved.customTemplateId || saved.procedureType,
@@ -445,7 +452,7 @@ export const ConsentView: React.FC = () => {
       },
       formState: savedForm,
       clinicConfig,
-      signatureDataUrl: saved.patientSignature,
+      signatureDataUrl: savedSignature,
       generatedDateText: saved.signedDate,
       templateOverride: savedOverride,
       customTemplates: customConsentTemplates

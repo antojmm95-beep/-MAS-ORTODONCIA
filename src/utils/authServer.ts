@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { AppUserPublic, UserAccountRole } from '../types/dental.ts';
+import { PASSWORD_MIN_LENGTH } from './passwordPolicy.ts';
 
 export interface StoredUserRecord {
   id: string;
@@ -9,11 +10,18 @@ export interface StoredUserRecord {
   normalizedUsername: string;
   fullName: string;
   role: UserAccountRole;
+  /** Clínica del usuario. Si falta se asume la clínica por defecto. */
+  clinicId?: string;
   doctorId?: string;
   doctorName?: string;
   active: boolean;
   salt: string;
   passwordHash: string;
+  /**
+   * Momento del último cambio de clave. Los tokens emitidos antes de esta
+   * marca se consideran inválidos: así se cierran las demás sesiones.
+   */
+  passwordChangedAt?: string;
   createdAt: string;
   updatedAt: string;
   lastLoginAt?: string;
@@ -24,6 +32,7 @@ export interface SessionTokenPayload {
   username: string;
   role: UserAccountRole;
   fullName: string;
+  clinicId?: string;
   doctorId?: string;
   doctorName?: string;
   jti: string;
@@ -53,19 +62,149 @@ export function validateUsernameInput(raw: string): string | null {
   return null;
 }
 
-export function validatePasswordInput(raw: string): string | null {
-  const password = String(raw || '');
-  if (password.length < 6) {
-    return 'La clave debe tener al menos 6 caracteres.';
+const PASSWORD_MAX_LENGTH = 128;
+
+/**
+ * Claves que aparecen en cualquier diccionario de fuerza bruta o que son
+ * obvias para este sistema. Se comparan contra la clave en minúsculas y contra
+ * la clave sin dígitos finales (`Password1234` → `password`).
+ */
+const COMMON_PASSWORDS = new Set([
+  'password', 'password1', 'passw0rd', 'contrasena', 'contraseña', 'clave',
+  'admin', 'administrador', 'administradora', 'root', 'user', 'usuario',
+  'qwerty', 'qwertyuiop', 'asdfghjkl', 'zxcvbnm', 'iloveyou', 'welcome',
+  'letmein', 'monkey', 'dragon', 'abc123', '123456', '123456789', '12345678',
+  '111111', '000000', '654321', 'qwerty123', '1q2w3e4r', 'zaq12wsx',
+  'clinica', 'clinica123', 'dental', 'dentista', 'odontologia', 'odonto',
+  'ortodoncia', 'masortodoncia', 'sonrisa', 'muela', 'diente'
+]);
+
+/** Secuencias de teclado y numéricas que no aportan entropía. */
+const TRIVIAL_SEQUENCES = [
+  '0123456789', '1234567890', 'abcdefghij', 'qwertyuiop', 'asdfghjkl',
+  '0987654321', '9876543210'
+];
+
+function collapseRepeats(value: string): string {
+  return value.replace(/(.)\1{2,}/g, '$1');
+}
+
+/**
+ * Política de contraseñas.
+ *
+ * Solo se valida al crear o cambiar una clave, nunca al iniciar sesión: una
+ * cuenta creada con la política anterior sigue pudiendo entrar.
+ *
+ * `context` permite rechazar claves que contengan el usuario o el nombre, que
+ * es la debilidad más común en un sistema con pocas cuentas internas.
+ */
+export function validatePasswordInput(
+  raw: string,
+  context?: { username?: string; fullName?: string }
+): string | null {
+  const password = String(raw ?? '');
+
+  if (password.length < PASSWORD_MIN_LENGTH) {
+    return `La clave debe tener al menos ${PASSWORD_MIN_LENGTH} caracteres.`;
   }
-  if (password.length > 128) {
-    return 'La clave no debe superar los 128 caracteres.';
+  if (password.length > PASSWORD_MAX_LENGTH) {
+    return `La clave no debe superar los ${PASSWORD_MAX_LENGTH} caracteres.`;
   }
+
+  const lower = password.toLowerCase();
+
+  const classes = [
+    /[a-z]/.test(password),
+    /[A-Z]/.test(password),
+    /[0-9]/.test(password),
+    /[^A-Za-z0-9]/.test(password)
+  ].filter(Boolean).length;
+  if (classes < 3) {
+    return 'La clave debe combinar al menos tres de estos tipos: minúsculas, mayúsculas, números y símbolos.';
+  }
+
+  // Comparar también sin los dígitos finales, que es el "endurecimiento"
+  // habitual de una clave obvia (`Password1234`, `clinica2026`).
+  const withoutTrailingDigits = lower.replace(/[0-9]+$/, '');
+  const strippedForComparison = lower.replace(/[^a-z0-9]+$/, '').replace(/[0-9]+$/, '');
+
+  if (
+    COMMON_PASSWORDS.has(lower) ||
+    (withoutTrailingDigits && COMMON_PASSWORDS.has(withoutTrailingDigits)) ||
+    (strippedForComparison && COMMON_PASSWORDS.has(strippedForComparison))
+  ) {
+    return 'La clave es demasiado común. Elija una que no aparezca en listas de claves conocidas.';
+  }
+
+  // Prefijo de diccionario: `Password1234!Ab` se cuela si solo se comparan
+  // cadenas exactas. Se rechaza cualquier clave que empiece por una palabra
+  // común, porque el relleno posterior no aporta entropía real.
+  const compactLower = lower.replace(/[^a-z0-9]/g, '');
+  for (const common of COMMON_PASSWORDS) {
+    if (common.length >= 5 && compactLower.startsWith(common)) {
+      return 'La clave empieza por una palabra común. Elija una frase que no sea predecible.';
+    }
+  }
+
+  if (TRIVIAL_SEQUENCES.some((sequence) => lower.includes(sequence))) {
+    return 'La clave no puede contener secuencias simples (1234567890, qwerty…).';
+  }
+
+  // Repeticiones largas: "aaaaaaaaaaaa", "111111111111".
+  if (collapseRepeats(password).length < 6) {
+    return 'La clave no puede basarse en caracteres repetidos.';
+  }
+
+  // Se comparan también las versiones sin separadores: el usuario `dr.carlos`
+  // se cuela en `Drcarlos2026!` si solo se busca la cadena literal.
+  const compact = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  const username = compact(context?.username || '');
+  const passwordCompact = compact(password);
+  if (username.length >= 3 && passwordCompact.includes(username)) {
+    return 'La clave no debe contener el nombre de usuario.';
+  }
+
+  const fullNameTokens = String(context?.fullName || '')
+    .toLowerCase()
+    .split(/[^a-záéíóúñü0-9]+/i)
+    .filter((token) => token.length >= 4);
+  const normalizedPassword = password
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  for (const token of fullNameTokens) {
+    const normalizedToken = token.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    if (normalizedPassword.includes(normalizedToken)) {
+      return 'La clave no debe contener el nombre de la persona.';
+    }
+  }
+
   return null;
 }
 
 export function validateUserRole(role: unknown): role is UserAccountRole {
   return typeof role === 'string' && VALID_ROLES.has(role as UserAccountRole);
+}
+
+/**
+ * ¿Se emitió el token antes del último cambio de clave del usuario?
+ *
+ * Si el usuario nunca cambió su clave (`passwordChangedAt` nulo) cualquier
+ * token es válido, de modo que desplegar esta función no cierra sesiones
+ * existentes. Cuando sí cambió, los tokens anteriores quedan revocados.
+ *
+ * Se usa `<` estricto: un token emitido en el mismo milisegundo que el cambio
+ * se considera válido (es el que acaba de entregar el propio cambio).
+ */
+export function isTokenOlderThanPasswordChange(
+  issuedAtMs: number,
+  passwordChangedAt?: string | null
+): boolean {
+  if (!passwordChangedAt) return false;
+  const changedMs = Date.parse(passwordChangedAt);
+  if (!Number.isFinite(changedMs)) return false;
+  return issuedAtMs < changedMs;
 }
 
 export async function hashPasswordScrypt(
@@ -110,6 +249,7 @@ export function sanitizePublicUser(record: StoredUserRecord): AppUserPublic {
     username: record.username,
     fullName: record.fullName,
     role: record.role,
+    clinicId: record.clinicId || undefined,
     doctorId: record.doctorId || undefined,
     doctorName: record.doctorName || undefined,
     active: record.active,
@@ -130,6 +270,7 @@ export function createSignedSessionToken(
     username: user.username,
     role: user.role,
     fullName: user.fullName,
+    clinicId: user.clinicId,
     doctorId: user.doctorId,
     doctorName: user.doctorName,
     jti: crypto.randomUUID(),
@@ -200,7 +341,10 @@ export async function bootstrapInitialAdminRecord(
   }
   const usernameErr = validateUsernameInput(input.username);
   if (usernameErr) throw new Error(usernameErr);
-  const passwordErr = validatePasswordInput(input.password);
+  const passwordErr = validatePasswordInput(input.password, {
+    username: input.username,
+    fullName
+  });
   if (passwordErr) throw new Error(passwordErr);
 
   const normalized = normalizeUsername(input.username);
@@ -218,6 +362,7 @@ export async function bootstrapInitialAdminRecord(
     active: true,
     salt,
     passwordHash,
+    passwordChangedAt: nowIso,
     createdAt: nowIso,
     updatedAt: nowIso,
     lastLoginAt: nowIso
@@ -305,7 +450,10 @@ export async function createManagedUserRecord(
   }
   const usernameErr = validateUsernameInput(input.username);
   if (usernameErr) throw new Error(usernameErr);
-  const passwordErr = validatePasswordInput(input.password);
+  const passwordErr = validatePasswordInput(input.password, {
+    username: input.username,
+    fullName
+  });
   if (passwordErr) throw new Error(passwordErr);
 
   const normalized = normalizeUsername(input.username);
@@ -325,6 +473,7 @@ export async function createManagedUserRecord(
     active: input.active !== undefined ? Boolean(input.active) : true,
     salt,
     passwordHash,
+    passwordChangedAt: nowIso,
     createdAt: nowIso,
     updatedAt: nowIso
   };
@@ -397,12 +546,21 @@ export async function updateManagedUserRecord(
 
   let nextSalt = target.salt;
   let nextHash = target.passwordHash;
+  let nextPasswordChangedAt = target.passwordChangedAt;
   if (patch.password !== undefined && patch.password !== '') {
-    const passwordErr = validatePasswordInput(patch.password);
+    // Se valida contra el usuario y nombre resultantes, no los anteriores: si
+    // se cambiaron en la misma edición, la clave no debe contener los nuevos.
+    const passwordErr = validatePasswordInput(patch.password, {
+      username: nextUsername,
+      fullName: nextFullName
+    });
     if (passwordErr) throw new Error(passwordErr);
     const hashed = await hashPasswordScrypt(patch.password);
     nextSalt = hashed.salt;
     nextHash = hashed.passwordHash;
+    // Un reset desde administración también invalida las sesiones abiertas del
+    // afectado: es exactamente lo que se espera al resetear una clave.
+    nextPasswordChangedAt = nowIso;
   }
 
   const updated: StoredUserRecord = {
@@ -426,6 +584,62 @@ export async function updateManagedUserRecord(
     active: nextActive,
     salt: nextSalt,
     passwordHash: nextHash,
+    passwordChangedAt: nextPasswordChangedAt,
+    updatedAt: nowIso
+  };
+
+  return {
+    records: records.map((u) => (u.id === target.id ? updated : u)),
+    user: updated
+  };
+}
+
+/**
+ * Cambio de clave por el propio usuario.
+ *
+ * Deliberadamente **no** reutiliza `updateManagedUserRecord`: esa función acepta
+ * `role`, `active` y `username`, y exponerla al usuario sería una escalada de
+ * privilegios. Aquí solo se toca la clave del usuario indicado.
+ *
+ * Exige la clave actual para que una sesión robada no pueda apropiarse de la
+ * cuenta cambiando la clave.
+ */
+export async function changeOwnPasswordRecord(
+  records: StoredUserRecord[],
+  userId: string,
+  input: { currentPassword: string; newPassword: string },
+  nowIso: string = new Date().toISOString()
+): Promise<{ records: StoredUserRecord[]; user: StoredUserRecord }> {
+  const target = records.find((u) => u.id === userId && u.active);
+  // Mensaje único para "no existe" y "no coincide la clave": no se filtra si la
+  // cuenta existe.
+  if (!target) throw new Error('La clave actual no es correcta.');
+
+  const currentOk = await verifyPasswordScrypt(
+    input.currentPassword,
+    target.salt,
+    target.passwordHash
+  );
+  if (!currentOk) throw new Error('La clave actual no es correcta.');
+
+  const newPassword = String(input.newPassword || '');
+  if (newPassword === String(input.currentPassword || '')) {
+    throw new Error('La clave nueva debe ser distinta de la actual.');
+  }
+
+  const passwordErr = validatePasswordInput(newPassword, {
+    username: target.username,
+    fullName: target.fullName
+  });
+  if (passwordErr) throw new Error(passwordErr);
+
+  const { salt, passwordHash } = await hashPasswordScrypt(newPassword);
+  const updated: StoredUserRecord = {
+    ...target,
+    salt,
+    passwordHash,
+    // Marca que invalida los tokens emitidos antes de este instante.
+    passwordChangedAt: nowIso,
     updatedAt: nowIso
   };
 

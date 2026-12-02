@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Shell(sed:*)",
+      "Shell(cd \"/home/lucia/.vscode/extensions/ms-vscode.remote.remote-containers-0.481.0/dist/spec-node\" 2>/dev/null; cd \"/home/lucia/.vscode/extensions/ms-vscode-remote.remote-containers-0.481.0/dist/spec-node\" && grep -o '.\\{400\\}uppercaseFirstLetter\\|.\\{0,200\\}localWorkspaceFolderBasename.\\{0,200\\}' devContainersSpecCLI.js | head -5)"
+    ],
+    "deny": [],
+    "defaultMode": "default"
+  }
+}
